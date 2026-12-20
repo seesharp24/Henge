@@ -44,6 +44,8 @@ static int cursor_scale(void) {
 #include <stdlib.h>
 #include <string.h>
 
+#include "pvg_d32s8.h"
+#include "pvg_store.h"
 #include "pvg_lite.h"
 #include "scroll_trace.h"
 #include "metallib.h"
@@ -159,6 +161,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
     double encode_time, gpu_wait_time;
+    BOOL late_store_enabled;
+    unsigned late_store_notes[3];
+    MTLRenderPassDescriptor *late_store_pass; /* retained for continuation segments on this replay's serial worker */
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
@@ -1808,6 +1813,51 @@ typedef struct {
         memcpy(col, r.p + o + 0x1c, sizeof col);
         c.clearColor = MTLClearColorMake(col[0], col[1], col[2], col[3]);
     }
+    /* Experimental type 12 fallback. Only materialize an object when a pass
+       actually binds the same missing ref as both depth and stencil. Keep
+       the result on the existing object so subsequent passes share it. */
+    if (r.size >= 0x4c && U32(0) && U32(0) == U32(0x28) &&
+        !d.depthAttachment.texture && !d.stencilAttachment.texture &&
+        !d.depthAttachment.level && !d.stencilAttachment.level &&
+        !d.depthAttachment.slice && !d.stencilAttachment.slice &&
+        !d.depthAttachment.depthPlane && !d.stencilAttachment.depthPlane &&
+        !U32(4) && !U32(0x2c)) {
+        const uint32_t ref = U32(0);
+        HvObject *ds = [self object:ref task:task];
+        if (ds && !ds->object && ds->entry[0] == ((184u << 8) | 12u)) {
+            const uint64_t addr = ((uint64_t)ds->entry[2] << 32) | ds->entry[1];
+            uint32_t prefix[24];
+            HvD32S8Layout shape;
+            id<MTLTexture> c0 = d.colorAttachments[0].texture;
+            if (addr && !hv_pvg_lite_task_read(lite, task, addr, prefix, sizeof prefix) &&
+                hv_pvg_d32s8_shape(ds->entry[0], prefix, &shape) &&
+                (!c0 || (c0.sampleCount == shape.samples && c0.width == shape.width &&
+                         c0.height == shape.height && !d.colorAttachments[0].level)) &&
+                [device supportsTextureSampleCount:shape.samples]) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                    width:shape.width height:shape.height mipmapped:NO];
+                td.textureType = shape.samples == 1 ? MTLTextureType2D : MTLTextureType2DMultisample;
+                td.sampleCount = shape.samples;
+                td.storageMode = MTLStorageModePrivate;
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+                id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+                if (tex) {
+                    /* The regular page path assumes a single plane. This trial
+                       is GPU-only and does not advertise CPU synchronization. */
+                    ds->object = tex;
+                    d.depthAttachment.texture = tex;
+                    d.stencilAttachment.texture = tex;
+                    [self complain:[NSString stringWithFormat:@"D32S8 trial bound task %u %ux%u %ux",
+                                    task, shape.width, shape.height, shape.samples]];
+                } else {
+                    [self complain:@"D32S8 trial allocation failed"];
+                }
+            } else {
+                [self complain:@"D32S8 trial skipped unrecognized or incompatible layout"];
+            }
+        }
+    }
     /* Memoryless and resolve store actions want the matching textures; a pass with none stays dontCare. */
     for (int i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
@@ -1901,7 +1951,56 @@ typedef struct {
         [m appendFormat:@" depth ref %u stencil ref %u", U32(0), U32(0x28)];
         [self complain:m];
     }
+    late_store_pass = (e && late_store_enabled) ? d : nil;
     return e;
+}
+/* Use the descriptor of this encoder, including for a continuation segment.
+   The order of the two payload words isn't present in ordinary Henge logs. */
+- (void)lateStore:(id<MTLRenderCommandEncoder>)encoder pass:(MTLRenderPassDescriptor *)desc
+              tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (!desc || r.size != 8) {
+        [self complain:@"LateStore v1 unexpected record size or missing pass"];
+        return;
+    }
+    HvStoreTarget slots[10] = {0};
+    unsigned first = tag == HVST_COLOR ? 0 : tag == HVST_DEPTH ? 8 : 9;
+    unsigned end = tag == HVST_COLOR ? 8 : first + 1;
+    unsigned live = 0, pendingMask = 0;
+    for (unsigned i = first; i < end; ++i) {
+        MTLRenderPassAttachmentDescriptor *att;
+        if (i == 8) att = desc.depthAttachment;
+        else if (i == 9) att = desc.stencilAttachment;
+        else att = desc.colorAttachments[i];
+        id<MTLTexture> texture = att.texture;
+        if (!texture) continue;
+        id<MTLTexture> resolve = att.resolveTexture;
+        slots[i] = (HvStoreTarget){
+            1, att.storeAction == MTLStoreActionUnknown,
+            texture.storageMode != MTLStorageModeMemoryless,
+            texture.sampleCount > 1 && resolve && resolve.sampleCount == 1 &&
+                resolve.storageMode != MTLStorageModeMemoryless
+        };
+        live |= 1u << i;
+        if (slots[i].pending) pendingMask |= 1u << i;
+    }
+    HvStoreChoice pick = {0};
+    int apply = hvst_choose(tag, r.p, r.size, slots, &pick);
+    /* Capped diagnostics for these records only. No shader, texture or buffer dump. */
+    unsigned lane = tag == HVST_COLOR ? 0 : tag == HVST_DEPTH ? 1 : 2;
+    if (late_store_notes[lane] < 64) {
+        ++late_store_notes[lane];
+        uint32_t w[2];
+        memcpy(w, r.p, sizeof w);
+        [self complain:[NSString stringWithFormat:
+            @"LateStore v1 task %u tag %u words %08x %08x live %03x pending %03x %@ slot %u action %u",
+            task, tag, w[0], w[1], live, pendingMask,
+            !apply ? @"skip" : pick.fallback ? @"fallback" : @"replay", pick.slot, pick.action]];
+    }
+    if (!apply) return;
+    MTLStoreAction action = (MTLStoreAction)pick.action;
+    if (tag == HVST_COLOR) [encoder setColorStoreAction:action atIndex:pick.slot];
+    else if (tag == HVST_DEPTH) [encoder setDepthStoreAction:action];
+    else [encoder setStencilStoreAction:action];
 }
 
 /* One serialized call. Tags are the guest's. */
@@ -2694,10 +2793,14 @@ typedef struct {
                     else if (tag == 33 || tag == 32) [self complain:[NSString stringWithFormat:@"pass description %u (%u bytes) not done", tag, size]];
                 } else if (etype == 0 && tag == 26) {
                     if (e) [e endEncoding];
+                    e = nil;
                     e = [self beginPass:r task:task commandBuffer:cb];
                     pipeline_set = NO, tess_factors = NO;
                 } else if (e) {
-                    if (etype == 0) [self render:e tag:tag rec:r task:task];
+                    if (etype == 0 && late_store_enabled &&
+                        (tag == HVST_COLOR || tag == HVST_DEPTH || tag == HVST_STENCIL))
+                        [self lateStore:e pass:late_store_pass tag:tag rec:r task:task];
+                    else if (etype == 0) [self render:e tag:tag rec:r task:task];
                     else if (etype == 1) [self compute:e tag:tag rec:r task:task];
                     else [self blit:e tag:tag rec:r task:task];
                 }
@@ -2710,6 +2813,7 @@ typedef struct {
         if (!more && e) { [e endEncoding]; e = nil; }
     }
     if (e) [e endEncoding];
+    late_store_pass = nil;
     if (sync_after) { /* the guest wants these back as soon as this is done */
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
@@ -3328,6 +3432,9 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->planar_uses = [NSMutableDictionary new];
         r->planar_hashes = [NSMutableDictionary new];
         r->complaints = [NSMutableSet new];
+        const char *disable_late_store = getenv("HV_PVG_NO_LATE_STORE");
+        r->late_store_enabled = !(disable_late_store && atoi(disable_late_store));
+        fprintf(stderr, "hengevm: pvg-metal: LateStore v1 %s\n", r->late_store_enabled ? "enabled" : "disabled");
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
         r->separate_cursor = TARGET_OS_IOS && !cp.on && !getenv("HV_PVG_CURSOR_IN_FRAME");
