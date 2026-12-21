@@ -46,6 +46,7 @@ static int cursor_scale(void) {
 
 #include "pvg_d32s8.h"
 #include "pvg_store.h"
+#include "pvg_commands.h"
 #include "pvg_lite.h"
 #include "scroll_trace.h"
 #include "metallib.h"
@@ -71,6 +72,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 @public
     id object;
     uint32_t entry[3];
+    NSData *hv5_function_key;
     /* A buffer's guest pages, mapped contiguously. */
     uint8_t *mapped;
     BOOL mapping_in_buffer; /* the buffer over them frees them */
@@ -163,7 +165,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double encode_time, gpu_wait_time;
     BOOL late_store_enabled;
     unsigned late_store_notes[3];
-    unsigned probe_records[4], probe_pipes[2];
+    unsigned probe_records[6], probe_pipes[2];
+    BOOL hv5_commands, hv5_check_functions;
+    unsigned hv5_changes, hv5_libs, hv5_binds[2];
+    NSUInteger hv5_compute_limit;
     MTLRenderPassDescriptor *late_store_pass; /* retained for continuation segments on this replay's serial worker */
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
@@ -590,6 +595,17 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         [self complain:[NSString stringWithFormat:@"library with %lu functions", (unsigned long)library.functionNames.count]];
         return nil;
     }
+    if (hv5_libs < 112) {
+        NSString *f = library.functionNames.firstObject;
+        if ([f isEqualToString:@"cover"] || [f isEqualToString:@"green"] ||
+            [f isEqualToString:@"midgray"] || [f isEqualToString:@"paint_red"] ||
+            [f isEqualToString:@"fill_words"] || [f isEqualToString:@"paint_tex"]) {
+            ++hv5_libs;
+            [self complain:[NSString stringWithFormat:
+                @"MetalCheck v5 library #%u task %u first %@ count %lu",
+                hv5_libs, task, f, (unsigned long)library.functionNames.count]];
+        }
+    }
     return [library newFunctionWithName:library.functionNames.firstObject];
 }
 
@@ -958,7 +974,7 @@ static unsigned long long archive_cap(void) {
         id state = [self pipelineState:tag descriptor:descriptor error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
 
-        if (state && tag == 0xe && probe_pipes[0] < 32) {
+        if (state && tag == 0xe && probe_pipes[0] < 96) {
             MTLRenderPipelineDescriptor *hp = descriptor;
             if ([hp.vertexFunction.name isEqualToString:@"cover"]) {
                 NSString *f = hp.fragmentFunction.name;
@@ -969,9 +985,10 @@ static unsigned long long archive_cap(void) {
                     [f isEqualToString:@"read_tex"] ? "read_tex" :
                     [f isEqualToString:@"dual"] ? "dual" : "other";
                 ++probe_pipes[0];
+                objc_setAssociatedObject(state, &probe_pipes[0], [NSString stringWithFormat:@"%u", probe_pipes[0]], OBJC_ASSOCIATION_RETAIN);
                 [self complain:[NSString stringWithFormat:
-                    @"MetalCheck v4 render task %u cover / %s format %lu", task, label,
-                    (unsigned long)hp.colorAttachments[0].pixelFormat]];
+                    @"MetalCheck v5 render task %u cover / %s format %lu #%u", task, label,
+                    (unsigned long)hp.colorAttachments[0].pixelFormat, probe_pipes[0]]];
             }
         }
         if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
@@ -1000,13 +1017,14 @@ static unsigned long long archive_cap(void) {
         if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
         else objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
 
-        if (state && probe_pipes[1] < 16) {
+        if (state && probe_pipes[1] < 48) {
             MTLComputePipelineDescriptor *hp = descriptor;
             NSString *f = hp.computeFunction.name;
             if ([f isEqualToString:@"fill_words"] || [f isEqualToString:@"paint_tex"]) {
                 ++probe_pipes[1];
-                [self complain:[NSString stringWithFormat:@"MetalCheck v4 compute task %u %s",
-                                 task, [f isEqualToString:@"fill_words"] ? "fill_words" : "paint_tex"]];
+                objc_setAssociatedObject(state, &probe_pipes[1], [NSString stringWithFormat:@"%u", probe_pipes[1]], OBJC_ASSOCIATION_RETAIN);
+                [self complain:[NSString stringWithFormat:@"MetalCheck v5 compute task %u %s #%u",
+                                 task, [f isEqualToString:@"fill_words"] ? "fill_words" : "paint_tex", probe_pipes[1]]];
             }
         }
         return state;
@@ -1641,6 +1659,26 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
     if (!plane) mapped_textures[@(h.mapping)] = o->object;
 }
 
+/* A reused function slot can retain its 12-byte object-table entry even
+   when a different library now occupies the referenced guest memory.
+   Recheck just the length and leading metadata on function resolution.
+   No dumping, flushing whole tasks or scanning buffers on each draw. */
+- (NSData *)hv5FunctionKey:(uint64_t)address task:(uint32_t)task {
+    uint8_t h[12];
+    if (!address || address > UINT64_MAX - sizeof h ||
+        hv_pvg_lite_task_read(lite, task, address, h, sizeof h)) return nil;
+    uint64_t start;
+    uint32_t length;
+    memcpy(&start, h, 8);
+    memcpy(&length, h + 8, 4);
+    const uint32_t count = hv5_prefix_size(start, length);
+    uint8_t key[4 + HV5_PREFIX];
+    if (!count || hv_pvg_lite_task_read(lite, task, start, key + 4, count) ||
+        memcmp(key + 4, "MTLB", 4)) return nil;
+    memcpy(key, &length, 4);
+    return [NSData dataWithBytes:key length:4 + count];
+}
+
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task {
     if (!ref) return nil;
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
@@ -1649,6 +1687,19 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
     NSMutableDictionary *objs = tasks[@(task)];
     if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
     HvObject *o = objs[@(ref)];
+    NSData *hv5_key = nil;
+    if (hv5_check_functions && (e[0] & 0xff) == OBJ_FUNCTION) {
+        hv5_key = [self hv5FunctionKey:((uint64_t)e[2] << 32) | e[1] task:task];
+        if (hv5_key && o && o->hv5_function_key && !memcmp(o->entry, e, 12) &&
+            ![o->hv5_function_key isEqualToData:hv5_key]) {
+            if (hv5_changes < 48) {
+                ++hv5_changes;
+                [self complain:[NSString stringWithFormat:
+                    @"MetalCheck v5 changed function metadata #%u task %u ref %u", hv5_changes, task, ref]];
+            }
+            o = nil; /* fall through to the existing object creation path */
+        }
+    }
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
@@ -1675,6 +1726,7 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
     o = [HvObject new];
     memcpy(o->entry, e, 12);
     objs[@(ref)] = o;
+    if (hv5_key) o->hv5_function_key = hv5_key;
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
     switch (type) {
@@ -1979,7 +2031,7 @@ typedef struct {
         [m appendFormat:@" depth ref %u stencil ref %u", U32(0), U32(0x28)];
         [self complain:m];
     }
-    late_store_pass = (e && late_store_enabled) ? d : nil;
+    late_store_pass = (e && (late_store_enabled || hv5_commands)) ? d : nil;
     return e;
 }
 /* Use the descriptor of this encoder, including for a continuation segment.
@@ -2031,26 +2083,54 @@ typedef struct {
     else [encoder setStencilStoreAction:action];
 }
 
-/* v4 records only a bounded set of command arguments. No GPU buffer contents,
-   framebuffer pixels or shaders are dumped. Do not interpret a guessed layout. */
-- (void)noteMetalCase:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
-    const unsigned lane = tag == 16 ? 0 : tag == 17 ? 1 : tag == 132 ? 2 : 3;
-    if (probe_records[lane] >= 16 || !r.p) return;
-    if (tag != 201) {
-        id<MTLTexture> t = late_store_pass.colorAttachments[0].texture;
-        if (!t || t.width != 256 || t.height != 128 || t.pixelFormat != MTLPixelFormatRGBA8Unorm) return;
+/* Called only for the three records below, with the matching encoder kind.
+   Use the real pipeline and native indirect arguments. No CPU readback. */
+- (const char *)replayMetalCase:(uint32_t)tag rec:(Rec)r task:(uint32_t)task encoder:(id)raw {
+    Hv5Command c;
+    if (!hv5_decode(tag, r.p, r.size, &c)) return "skip invalid layout";
+    if (tag == HV5_VISIBILITY) {
+        id<MTLRenderCommandEncoder> enc = raw;
+        if (!c.value) {
+            [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+            return "replay disabled";
+        }
+        id<MTLBuffer> result = late_store_pass.visibilityResultBuffer;
+        if (!result || ![(id)result conformsToProtocol:@protocol(MTLBuffer)] ||
+            !hv5_fits(result.length, c.offset, sizeof(uint64_t))) return "skip visibility buffer";
+        [enc setVisibilityResultMode:(MTLVisibilityResultMode)c.value offset:(NSUInteger)c.offset];
+        return "replay visibility";
     }
-    ++probe_records[lane];
-    uint32_t words[9] = {0};
-    const unsigned n = r.size < sizeof words ? r.size : (unsigned)sizeof words;
-    memcpy(words, r.p, n);
-    NSMutableString *line = [NSMutableString stringWithFormat:
-        @"MetalCheck v4 task %u tag %u bytes %u%s words", task, tag, (unsigned)r.size,
-        n < r.size ? " truncated" : ""];
-    for (unsigned i = 0; i < (n + 3u) / 4u; ++i) [line appendFormat:@" %08x", words[i]];
-    if (tag == 132) [line appendFormat:@" visibility-buffer %s",
-        late_store_pass.visibilityResultBuffer ? "present" : "absent"];
-    [self complain:line];
+    if (!pipeline_set) return "skip missing pipeline";
+    id<MTLBuffer> args = [self get:c.ref task:task];
+    if (!args || ![(id)args conformsToProtocol:@protocol(MTLBuffer)]) return "skip missing buffer";
+    if (tag == HV5_DRAW) {
+        if (!hv5_fits(args.length, c.offset, sizeof(MTLDrawPrimitivesIndirectArguments)))
+            return "skip draw range";
+        [(id<MTLRenderCommandEncoder>)raw drawPrimitives:(MTLPrimitiveType)c.value
+                 indirectBuffer:args indirectBufferOffset:(NSUInteger)c.offset];
+        ++draws;
+        return "replay draw";
+    }
+    if (!hv5_fits(args.length, c.offset, sizeof(MTLDispatchThreadgroupsIndirectArguments)))
+        return "skip dispatch range";
+    MTLSize m = device.maxThreadsPerThreadgroup;
+    if (!hv5_group(c, m.width, m.height, m.depth, hv5_compute_limit)) return "skip invalid group";
+    [(id<MTLComputeCommandEncoder>)raw dispatchThreadgroupsWithIndirectBuffer:args
+         indirectBufferOffset:(NSUInteger)c.offset threadsPerThreadgroup:MTLSizeMake(c.x, c.y, c.z)];
+    return "replay dispatch";
+}
+
+- (void)noteMetalCase:(uint32_t)tag rec:(Rec)r task:(uint32_t)task result:(const char *)outcome {
+    const unsigned lane = tag == HV5_DRAW ? 0 : tag == HV5_VISIBILITY ? 1 : 2;
+    const unsigned slot = lane + (outcome[0] == 's' ? 3u : 0u);
+    if (probe_records[slot] >= 24 || !r.p) return;
+    ++probe_records[slot];
+    Hv5Command c = {0};
+    (void)hv5_decode(tag, r.p, r.size, &c);
+    [self complain:[NSString stringWithFormat:
+        @"MetalCheck v5 task %u tag %u bytes %u %s ref %u offset %llu value %u local %llux%llux%llu",
+        task, tag, (unsigned)r.size, outcome, c.ref, (unsigned long long)c.offset, c.value,
+        (unsigned long long)c.x, (unsigned long long)c.y, (unsigned long long)c.z]];
 }
 
 /* One serialized call. Tags are the guest's. */
@@ -2094,6 +2174,18 @@ typedef struct {
     case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
         id state = [self get:U32(0) task:task];
         if (state) [e setRenderPipelineState:state];
+        if (state && probe_pipes[0] && hv5_binds[0] < 96) {
+            id<MTLTexture> target = late_store_pass.colorAttachments[0].texture;
+            if (target && (target.width == 256 || target.width == 257 || target.width == 1280)) {
+                NSString *number = objc_getAssociatedObject(state, &probe_pipes[0]);
+                if (number) {
+                    ++hv5_binds[0];
+                    [self complain:[NSString stringWithFormat:
+                        @"MetalCheck v5 bind render #%u task %u created #%@ format %lu",
+                        hv5_binds[0], task, number, (unsigned long)target.pixelFormat]];
+                }
+            }
+        }
         pipeline_set = state != nil;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
         break;
@@ -2481,6 +2573,15 @@ typedef struct {
     case 208: {
         id state = [self get:U32(0) task:task];
         if (state) [e setComputePipelineState:state];
+        hv5_compute_limit = state && hv5_commands ? [(id<MTLComputePipelineState>)state maxTotalThreadsPerThreadgroup] : 0;
+        if (state && probe_pipes[1] && hv5_binds[1] < 48) {
+            NSString *number = objc_getAssociatedObject(state, &probe_pipes[1]);
+            if (number) {
+                ++hv5_binds[1];
+                [self complain:[NSString stringWithFormat:
+                    @"MetalCheck v5 bind compute #%u task %u created #%@", hv5_binds[1], task, number]];
+            }
+        }
         pipeline_set = state != nil;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
         break;
@@ -2847,10 +2948,12 @@ typedef struct {
                     e = [self beginPass:r task:task commandBuffer:cb];
                     pipeline_set = NO, tess_factors = NO;
                 } else if (e) {
-                    if ((etype == 0 && (tag == 16 || tag == 17 || tag == 132)) ||
-                        (etype == 1 && tag == 201))
-                        [self noteMetalCase:tag rec:r task:task];
-                    if (etype == 0 && late_store_enabled &&
+                    if (hv5_commands &&
+                        ((etype == 0 && ((tag == HV5_DRAW && !hv_pvg_lite_old_driver(lite)) || tag == HV5_VISIBILITY)) ||
+                         (etype == 1 && tag == HV5_DISPATCH))) {
+                        const char *outcome = [self replayMetalCase:tag rec:r task:task encoder:e];
+                        [self noteMetalCase:tag rec:r task:task result:outcome];
+                    } else if (etype == 0 && late_store_enabled &&
                         (tag == HVST_COLOR || tag == HVST_DEPTH || tag == HVST_STENCIL))
                         [self lateStore:e pass:late_store_pass tag:tag rec:r task:task];
                     else if (etype == 0) [self render:e tag:tag rec:r task:task];
@@ -3488,6 +3591,12 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         const char *disable_late_store = getenv("HV_PVG_NO_LATE_STORE");
         r->late_store_enabled = !(disable_late_store && atoi(disable_late_store));
         fprintf(stderr, "hengevm: pvg-metal: LateStore v2 %s\n", r->late_store_enabled ? "enabled" : "disabled");
+        const char *no_cmd5 = getenv("HV_PVG_NO_COMMANDS_V5");
+        const char *no_check5 = getenv("HV_PVG_NO_FUNCTION_CHECK");
+        r->hv5_commands = !(no_cmd5 && atoi(no_cmd5));
+        r->hv5_check_functions = YES && !(no_check5 && atoi(no_check5));
+        fprintf(stderr, "hengevm: pvg-metal: MetalCheck v5 commands %s function check %s\n",
+                r->hv5_commands ? "on" : "off", r->hv5_check_functions ? "on" : "off");
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
         r->separate_cursor = TARGET_OS_IOS && !cp.on && !getenv("HV_PVG_CURSOR_IN_FRAME");
