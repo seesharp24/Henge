@@ -1,0 +1,17 @@
+[package]
+name = "henge-emproxy"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+boringtun = { version = "=0.7.1", default-features = false }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+
+[profile.release]
+opt-level = "s"
+debug = false

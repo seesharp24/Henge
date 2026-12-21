@@ -180,6 +180,19 @@ targets:
         INFOPLIST_FILE: HengeJITHelper/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_OBJC_BRIDGING_HEADER: HengeJITHelper/HengeEMProxy.h
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/deps/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lhenge_emproxy"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+          - "-liconv"
+          - "-lresolv"
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"
         LD_RUNPATH_SEARCH_PATHS:

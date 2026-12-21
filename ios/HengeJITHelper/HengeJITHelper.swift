@@ -45,6 +45,19 @@ private enum HengeJITWork {
             let pairingURL = root.appendingPathComponent("pairingFile-\(UUID().uuidString).plist")
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? manager.removeItem(at: pairingURL) }
+
+            // A separate process must keep answering WireGuard while Henge is
+            // stopped in the debugger. The serial request owns it until detach.
+            let proxy = henge_emproxy_begin()
+            defer { henge_emproxy_end(proxy) }
+            let proxyNote = "Henge EMProxy v1 " + String(cString: proxy.note)
+            NSLog("[HengeJIT] %@", proxyNote)
+            portNote += " [" + proxyNote + "]"
+            if !proxy.ready {
+                return .init(success: false,
+                             message: proxyNote + ". Close SideStore, toggle the WireGuard Loopback profile off and on, then retry.",
+                             txmPresent: StikJIT.isTXMPresent)
+            }
             if needsScan {
                 if let port = findRSDPort(pairingFile: pairingURL, base: configuration) {
                     configuration.rsdPort = port
@@ -62,7 +75,7 @@ private enum HengeJITWork {
                 switch readiness {
                 case .ready(let security):
                     return .init(success: true,
-                                 message: "LocalDevVPN is reachable and the Developer Disk Image is ready." + portNote,
+                                 message: "The device is reachable and the Developer Disk Image is ready." + portNote,
                                  txmPresent: security.isTXMPresent)
                 case .unreachable(let reason), .preparationFailed(let reason):
                     return .init(success: false, message: reason + portNote, txmPresent: StikJIT.isTXMPresent)
