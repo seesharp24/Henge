@@ -40,6 +40,8 @@ enum EngineTuning {
     }
 
     static let defaults: [String: String] = [
+        // Keep the VM flag visible so synced framebuffer-only Metal layers get drawables.
+        "HV_HIDE_VMM": "0",
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
         // halves the CPU left for apps for animation few will notice.
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
