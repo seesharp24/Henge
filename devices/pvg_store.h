@@ -5,7 +5,7 @@
 #include <string.h>
 
 /* Trial for the three 8-byte render records isolated by henge-store.sh.
-   Tags are measured. Word order is still provisional. Never treat a guest
+   Observed color order is action, index on macOS 26.6.2. Never treat a guest
    value as an array subscript or send an unchecked enum to Metal. */
 enum { HVST_COLOR = 102, HVST_DEPTH = 105, HVST_STENCIL = 120 };
 enum { HVST_DISCARD = 0, HVST_STORE = 1, HVST_RESOLVE = 2, HVST_BOTH = 3 };
@@ -36,8 +36,8 @@ static inline int hvst_choose(uint32_t tag, const uint8_t *bytes, uint32_t lengt
     memcpy(w, bytes, sizeof w);
     /* Color looks like index + action in some order. Depth and stencil
        have no API index: accept a small zero-extended action in either word.
-       If both interpretations identify different live color targets, prefer
-       a unique deferred one. Otherwise do not guess an MRT index. */
+       Retain the v3 preference for a unique deferred match. The two-target
+       case below resolves the ambiguity using the measured wire order. */
     unsigned matches = 0, deferred = 0, pending = 0, pending_slot = 0;
     HvStoreChoice choice = {0}, late = {0};
     for (unsigned i = first; i < end; ++i) {
@@ -53,6 +53,15 @@ static inline int hvst_choose(uint32_t tag, const uint8_t *bytes, uint32_t lengt
     }
     if (deferred == 1) { *out = late; return 1; }
     if (matches == 1) { *out = choice; return 1; }
+    /* tag 102 showed 1,0 for Store on slot 0 and 1,1 for Store on slot 1.
+       Both slots can still be pending in the original pass descriptor.
+       Use the observed order only when both interpretations are valid and
+       deferred. Do not change single-slot behavior or override a fixed slot. */
+    if (tag == HVST_COLOR && deferred == 2 && w[1] < 8 &&
+        slots[w[1]].pending && hvst_allowed(slots[w[1]], w[0])) {
+        *out = (HvStoreChoice){w[1], w[0], 0};
+        return 1;
+    }
     if (matches || pending != 1) return 0;
 
     /* Unrecognized encoding. Only rescue one explicitly unknown attachment.

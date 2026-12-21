@@ -154,6 +154,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double encode_time, gpu_wait_time;
     BOOL late_store_enabled;
     unsigned late_store_notes[3];
+    unsigned probe_records[4], probe_pipes[2];
     MTLRenderPassDescriptor *late_store_pass; /* retained for continuation segments on this replay's serial worker */
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
@@ -536,6 +537,23 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         id state = tag == 0xe ? [device newRenderPipelineStateWithDescriptor:descriptor error:&err]
                               : [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
+
+        if (state && tag == 0xe && probe_pipes[0] < 32) {
+            MTLRenderPipelineDescriptor *hp = descriptor;
+            if ([hp.vertexFunction.name isEqualToString:@"cover"]) {
+                NSString *f = hp.fragmentFunction.name;
+                const char *label = [f isEqualToString:@"green"] ? "green" :
+                    [f isEqualToString:@"midgray"] ? "midgray" :
+                    [f isEqualToString:@"paint_red"] ? "paint_red" :
+                    [f isEqualToString:@"sample_tex"] ? "sample_tex" :
+                    [f isEqualToString:@"read_tex"] ? "read_tex" :
+                    [f isEqualToString:@"dual"] ? "dual" : "other";
+                ++probe_pipes[0];
+                [self complain:[NSString stringWithFormat:
+                    @"MetalCheck v4 render task %u cover / %s format %lu", task, label,
+                    (unsigned long)hp.colorAttachments[0].pixelFormat]];
+            }
+        }
         if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
             MTLRenderPipelineDescriptor *rp = descriptor;
             for (int i = 0; i < 4; i++) {
@@ -569,6 +587,16 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         id state = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
         else objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
+
+        if (state && probe_pipes[1] < 16) {
+            MTLComputePipelineDescriptor *hp = descriptor;
+            NSString *f = hp.computeFunction.name;
+            if ([f isEqualToString:@"fill_words"] || [f isEqualToString:@"paint_tex"]) {
+                ++probe_pipes[1];
+                [self complain:[NSString stringWithFormat:@"MetalCheck v4 compute task %u %s",
+                                 task, [f isEqualToString:@"fill_words"] ? "fill_words" : "paint_tex"]];
+            }
+        }
         return state;
     }
     if (tag == 3) { /* sampler: {tag, size, ref, bits, lod min, lod max, ...} */
@@ -1436,11 +1464,11 @@ typedef struct {
     return e;
 }
 /* Use the descriptor of this encoder, including for a continuation segment.
-   The order of the two payload words isn't present in ordinary Henge logs. */
+   The two payload words are logged here for tag-specific diagnosis. */
 - (void)lateStore:(id<MTLRenderCommandEncoder>)encoder pass:(MTLRenderPassDescriptor *)desc
               tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     if (!desc || r.size != 8) {
-        [self complain:@"LateStore v1 unexpected record size or missing pass"];
+        [self complain:@"LateStore v2 unexpected record size or missing pass"];
         return;
     }
     HvStoreTarget slots[10] = {0};
@@ -1473,7 +1501,7 @@ typedef struct {
         uint32_t w[2];
         memcpy(w, r.p, sizeof w);
         [self complain:[NSString stringWithFormat:
-            @"LateStore v1 task %u tag %u words %08x %08x live %03x pending %03x %@ slot %u action %u",
+            @"LateStore v2 task %u tag %u words %08x %08x live %03x pending %03x %@ slot %u action %u",
             task, tag, w[0], w[1], live, pendingMask,
             !apply ? @"skip" : pick.fallback ? @"fallback" : @"replay", pick.slot, pick.action]];
     }
@@ -1482,6 +1510,28 @@ typedef struct {
     if (tag == HVST_COLOR) [encoder setColorStoreAction:action atIndex:pick.slot];
     else if (tag == HVST_DEPTH) [encoder setDepthStoreAction:action];
     else [encoder setStencilStoreAction:action];
+}
+
+/* v4 records only a bounded set of command arguments. No GPU buffer contents,
+   framebuffer pixels or shaders are dumped. Do not interpret a guessed layout. */
+- (void)noteMetalCase:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    const unsigned lane = tag == 16 ? 0 : tag == 17 ? 1 : tag == 132 ? 2 : 3;
+    if (probe_records[lane] >= 16 || !r.p) return;
+    if (tag != 201) {
+        id<MTLTexture> t = late_store_pass.colorAttachments[0].texture;
+        if (!t || t.width != 256 || t.height != 128 || t.pixelFormat != MTLPixelFormatRGBA8Unorm) return;
+    }
+    ++probe_records[lane];
+    uint32_t words[9] = {0};
+    const unsigned n = r.size < sizeof words ? r.size : (unsigned)sizeof words;
+    memcpy(words, r.p, n);
+    NSMutableString *line = [NSMutableString stringWithFormat:
+        @"MetalCheck v4 task %u tag %u bytes %u%s words", task, tag, (unsigned)r.size,
+        n < r.size ? " truncated" : ""];
+    for (unsigned i = 0; i < (n + 3u) / 4u; ++i) [line appendFormat:@" %08x", words[i]];
+    if (tag == 132) [line appendFormat:@" visibility-buffer %s",
+        late_store_pass.visibilityResultBuffer ? "present" : "absent"];
+    [self complain:line];
 }
 
 /* One serialized call. Tags are the guest's. */
@@ -2270,6 +2320,9 @@ typedef struct {
                     e = [self beginPass:r task:task commandBuffer:cb];
                     pipeline_set = NO, tess_factors = NO;
                 } else if (e) {
+                    if ((etype == 0 && (tag == 16 || tag == 17 || tag == 132)) ||
+                        (etype == 1 && tag == 201))
+                        [self noteMetalCase:tag rec:r task:task];
                     if (etype == 0 && late_store_enabled &&
                         (tag == HVST_COLOR || tag == HVST_DEPTH || tag == HVST_STENCIL))
                         [self lateStore:e pass:late_store_pass tag:tag rec:r task:task];
@@ -2787,7 +2840,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->complaints = [NSMutableSet new];
         const char *disable_late_store = getenv("HV_PVG_NO_LATE_STORE");
         r->late_store_enabled = !(disable_late_store && atoi(disable_late_store));
-        fprintf(stderr, "hengevm: pvg-metal: LateStore v1 %s\n", r->late_store_enabled ? "enabled" : "disabled");
+        fprintf(stderr, "hengevm: pvg-metal: LateStore v2 %s\n", r->late_store_enabled ? "enabled" : "disabled");
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
 #if !TARGET_OS_IPHONE
