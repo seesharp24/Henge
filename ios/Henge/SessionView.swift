@@ -47,6 +47,7 @@ struct SessionView: View {
     @State private var pasteIssue: String?
     @State private var zoomed = false
     @State private var showDetails = false
+    @State private var gamingMode: Int32 = -1 // mirrors the running VM, never written to disk
     @State private var controlsHidden = false
     @State private var showRevealHint = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -517,22 +518,22 @@ struct SessionView: View {
 
     @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
         if !typing && !controlsHidden {
-            HStack {
+            HStack(spacing: 0) {
                 tool("eye.slash", "Hide controls") { hideControls() }
-                Spacer()
+                Spacer(minLength: 0)
                 tool("keyboard", "Keyboard") { typing = true }
-                Spacer()
+                Spacer(minLength: 0)
                 pasteTool
-                Spacer()
+                Spacer(minLength: 0)
                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
-                Spacer()
-                tool("info.circle", "Details") { showDetails = true }
-                Spacer()
+                Spacer(minLength: 0)
+                gamingAndDetails(tint: Desk.text, compact: layout.pad.width < 352, spaced: true)
+                Spacer(minLength: 0)
                 tool("pause.fill", "Pause") { pauseTapped() }
-                Spacer()
+                Spacer(minLength: 0)
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, controlInset(layout.pad.width, limit: 22))
             .frame(width: layout.pad.width, height: 54)
             .background(Desk.card, in: Capsule())
             .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
@@ -616,6 +617,64 @@ struct SessionView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
     }
 
+    private func controlInset(_ width: CGFloat, limit: CGFloat) -> CGFloat {
+        let buttons: CGFloat = width < 352 ? 7 : 8
+        return max(0, min(limit, (width - buttons * 44) / 2))
+    }
+
+    private var canToggleGaming: Bool {
+        state == 1 && !pausing && !guestAsleep && gamingMode >= 0
+    }
+
+    private func toggleGamingMode() {
+        guard canToggleGaming else { return }
+        let result = henge_vm_set_gaming_mode(gamingMode == 1 ? 0 : 1)
+        guard result >= 0 else { return }
+        gamingMode = result
+        HengeLog.log("gaming", result == 1
+            ? "Gaming Mode on, holding fast CPU priority"
+            : "Gaming Mode off, automatic CPU priority restored")
+    }
+
+    @ViewBuilder private func gamingAndDetails(tint: Color, compact: Bool, spaced: Bool) -> some View {
+        let on = gamingMode == 1
+        let icon = on ? "gamecontroller.fill" : "gamecontroller"
+        let status = gamingMode < 0 ? "Unavailable" : (on ? "On" : "Off")
+        if compact {
+            Menu {
+                Button {
+                    resetAutoSleep()
+                    toggleGamingMode()
+                } label: {
+                    Label(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode", systemImage: icon)
+                }
+                .disabled(!canToggleGaming)
+                Button {
+                    resetAutoSleep()
+                    showDetails = true
+                } label: {
+                    Label("Details", systemImage: "info.circle")
+                }
+            } label: {
+                Image(systemName: on ? icon : "ellipsis.circle")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(on ? Desk.accentLight : tint)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Gaming Mode and Details")
+            .accessibilityValue(Text(status))
+        } else {
+            tool(icon, "Gaming Mode", tint: on ? Desk.accentLight : tint, action: toggleGamingMode)
+                .background(Circle().fill(Desk.accentLight.opacity(on ? 0.18 : 0)).frame(width: 38, height: 38))
+                .accessibilityValue(Text(status))
+                .help(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode")
+                .disabled(!canToggleGaming)
+            if spaced { Spacer(minLength: 0) }
+            tool("info.circle", "Details", tint: tint) { showDetails = true }
+        }
+    }
+
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
         Button(action: { resetAutoSleep(); action() }) {
             Image(systemName: symbol)
@@ -637,12 +696,14 @@ struct SessionView: View {
             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
             pasteTool
             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
-            tool("info.circle", "Details", tint: .white) { showDetails = true }
-            Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
+            gamingAndDetails(tint: .white, compact: layout.touch.width < 352, spaced: false)
+            if layout.touch.width >= 377 {
+                Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
+            }
             tool("pause.fill", "Pause", tint: .white) { pauseTapped() }
             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, controlInset(layout.touch.width, limit: 8))
         .frame(height: 50)
         .deskGlass(in: Capsule())
         if controlsHidden {
@@ -1039,6 +1100,7 @@ struct SessionView: View {
         switch outcome {
         case .running:
             state = 1
+            gamingMode = henge_vm_gaming_mode()
             if resume != nil { HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0))) }
         case .failed(let reason):
             error = reason
@@ -1063,7 +1125,9 @@ struct SessionView: View {
         var lastPreview: UInt64?
         var tick = 0
         while !Task.isCancelled {
+            let previousState = state
             state = henge_vm_state()
+            if state == 1 && previousState != 1 { gamingMode = henge_vm_gaming_mode() }
             let asleep = henge_vm_sleeping() != 0
             let protection = InstantResume.recovery
             if protection != recovery {
@@ -1168,6 +1232,9 @@ struct SessionView: View {
                              + HengeLog.processPowerCounters()
                              + ", mouse moves in \(mouse.movesIn) out \(mouse.stepsOut) buttons \(mouse.buttonsIn) locked \(PointerLock.isLocked ? 1 : 0)"
                              + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)")
+                if gamingMode == 1 {
+                    HengeLog.log("gaming", "requested CPU class \(henge_vm_cpu_class()), fast = 0, cumulative efficiency ms \(slowMs), pointer ms \(pointerMs)")
+                }
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()
             }

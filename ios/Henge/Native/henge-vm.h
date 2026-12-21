@@ -137,6 +137,9 @@ unsigned henge_share_take_requests(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
+/* Per live machine. Both return 1 for Gaming Mode, 0 for automatic, -1 when unavailable. */
+int henge_vm_gaming_mode(void);
+int henge_vm_set_gaming_mode(int enabled);
 /* This iPad's battery, for the Mac to show as its own (devices/virtio_power.c). Any time, also before a Mac starts:
    percent 0-100; plugged: on external power. */
 void henge_vm_set_battery(double percent, int plugged, int charging, int full);

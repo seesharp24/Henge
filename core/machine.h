@@ -328,6 +328,7 @@ typedef struct HvQos {
        they are input like any other): from slow they take this middle class instead of the fast one, for the hold;
        clicks, keys, scrolling, touches and real load still make the CPUs fast. */
     int pointer_class;           /* qos_class_t, 0 when off */
+    int gaming;                  /* atomic, host only: hold the fast class for this running Mac */
     uint64_t pointer_at;         /* the last pointer move (hv_qos_pointer) */
 } HvQos;
 /* The state machine on its own (tests): what to want now, given busy CPU threads, the busiest foreground guest

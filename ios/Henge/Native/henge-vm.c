@@ -636,6 +636,23 @@ int henge_share_sleep_answer(void) { return hv_share_sleep_answer(); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
 void henge_vm_set_battery(double percent, int plugged, int charging, int full) { hv_power_set(percent, plugged, charging, full); }
 
+/* Keep the API read lock for the lifetime of the machine reference. The regular
+   100 ms evaluator owns the decision and each CPU thread changes its own QoS. */
+static int vm_gaming_mode(int request) {
+    if (!lock_running()) return -1;
+    HvQos *q = &hv_vm_machine()->qos;
+    int result = -1;
+    if (q->on) {
+        if (request >= 0) __atomic_store_n(&q->gaming, request != 0, __ATOMIC_RELAXED);
+        result = __atomic_load_n(&q->gaming, __ATOMIC_RELAXED);
+    }
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
+
+int henge_vm_gaming_mode(void) { return vm_gaming_mode(-1); }
+int henge_vm_set_gaming_mode(int enabled) { return vm_gaming_mode(enabled != 0); }
+
 /* Efficiency cores (HvQos): the class the Mac's CPUs are in: 0 fast, 1 efficiency cores, 2 the pointer class; -1 when
    the policy is off or no Mac runs. */
 int henge_vm_cpu_class(void) {

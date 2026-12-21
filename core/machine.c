@@ -131,6 +131,7 @@ static void qos_init(HvMachine *m) {
     if (v && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
     else if (v && !strcmp(v, "utility")) q->pointer_class = QOS_CLASS_UTILITY;
     q->want = q->apply = HV_QOS_FAST;
+    q->gaming = 0;
 }
 
 /* Slow -> fast: input, the start (grace), more busy CPU threads than the efficiency cores carry (up, measured
@@ -155,6 +156,13 @@ int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input) {
 int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int pointer) {
     if (pointer && busy >= q->down) input = 1; /* pointing while the Mac works: as any input */
     int want = hv_qos_decide(q, now, busy, top, input);
+    /* Keep tracking automatic demand even when the user holds the fast class.
+       Override both idle and pointer requests, without fabricating input, extending
+       the input deadline or changing the individual CPU threads from the UI. */
+    if (want == HV_QOS_SLOW && __atomic_load_n(&q->gaming, __ATOMIC_RELAXED)) {
+        q->why = 1; /* count the user-requested workload with fast for load */
+        return HV_QOS_FAST;
+    }
     return want == HV_QOS_SLOW && pointer ? HV_QOS_POINTER : want;
 }
 
