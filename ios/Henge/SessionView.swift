@@ -352,6 +352,8 @@ struct SessionView: View {
             VolumeClicks.shared.stop()
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+        .modifier(InstallPilotUI(ready: activeScene && state == 1 && !guestAsleep && !pausing &&
+                                      !pauseWanted && !showDetails && !confirmStop && shutDownAsked == nil))
         .task(id: bootAttempt) { await run() }
         .task {
             await Sharing.bridge {

@@ -44,5 +44,6 @@ struct HengeJITRequest: Codable, Sendable {
         let success: Bool
         let message: String
         let txmPresent: Bool?
+        var pilotPort: UInt16? = nil
     }
 }

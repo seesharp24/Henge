@@ -1,0 +1,22 @@
+[package]
+name = "henge_pilot"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["remote_pairing", "ring", "tcp", "afc", "rsd", "installation_proxy", "tunnel_tcp_stack"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "macros", "time", "io-util", "fs"] }
+boringtun = { version = "=0.7.1", default-features = false }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+plist = "1.8"
+zip = { version = "=6.0.0", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+debug = false

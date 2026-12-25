@@ -100,7 +100,7 @@ private enum HengeJITWork {
                     preparationProgress: { NSLog("[HengeJIT] prepare: %@", String(describing: $0)) },
                     progress: { NSLog("[HengeJIT] %@", $0) })
                 return .init(success: true, message: "Henge detached cleanly from its built-in JIT helper." + portNote,
-                             txmPresent: StikJIT.isTXMPresent)
+                             txmPresent: StikJIT.isTXMPresent, pilotPort: configuration.rsdPort)
             case .resetDDI:
                 preconditionFailure("Handled above")
             }

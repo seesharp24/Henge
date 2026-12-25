@@ -47,6 +47,7 @@ targets:
         buildPhase: resources
       # The messages the app and its JIT helper exchange.
       - path: HengeJITHelper/HengeJITMessages.swift
+      - path: HengeJITHelper/HengeEMProxy.c
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(HENGE_BUNDLE_IDENTIFIER)
@@ -86,7 +87,10 @@ targets:
           - "-lresolv"
           - "-lcompression"
           # On-device pairing for Built-in StikJIT (from Husk's src/rppairing-ios).
-          - "-lhusk_rppairing"
+          # One Rust static library in this process, including the original pairing module.
+          - "-lhenge_pilot"
+          - "-framework"
+          - "Security"
           - "-framework"
           - "Metal"
           - "-framework"

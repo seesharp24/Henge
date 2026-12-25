@@ -3,3 +3,9 @@
 #include "Native/henge-tl.h"
 #include "Native/HuskRPPairing.h"
 #include "hvsparse.h"
+#include <stddef.h>
+#include <stdint.h>
+#include "../HengeJITHelper/HengeEMProxy.h"
+int32_t henge_pilot_run(const uint8_t *bytes, size_t len, uint16_t port, const char *host,
+                        const char *path, const char *bid, const char *hash, const char *nonce,
+                        char *out, size_t cap);

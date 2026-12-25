@@ -401,6 +401,7 @@ final class JITCoordinator: ObservableObject {
                     switch result {
                     case .success(let response):
                         self?.txmPresent = response.txmPresent
+                        if response.success { InstallPilot.verifiedPort = response.pilotPort }
                         HengeLog.log("jit", "helper: \(response.message)")
                         if !response.success {
                             guard let self else { return }
