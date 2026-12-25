@@ -2,6 +2,29 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
+// Owned by the helper's serial status loop. The display may turn off and
+// the user can still sleep the Mac manually. A lost connection cannot
+// leave a permanent assertion. Renew before releasing the previous one.
+typedef struct {
+    IOPMAssertionID assertion;
+    uint64_t pulse;
+} HengeKeepAwake;
+
+static int hengeUpdateKeepAwake(HengeKeepAwake *hold, uint64_t pulse) {
+    if (pulse == hold->pulse) return 1;
+    IOPMAssertionID next = kIOPMNullAssertionID;
+    if (pulse) {
+        IOReturn result = IOPMAssertionCreateWithDescription(
+            kIOPMAssertionTypePreventUserIdleSystemSleep, CFSTR("Henge Keep Awake"),
+            NULL, NULL, NULL, 45.0, kIOPMAssertionTimeoutActionTurnOff, &next);
+        if (result != kIOReturnSuccess) return 0;
+    }
+    if (hold->assertion != kIOPMNullAssertionID) IOPMAssertionRelease(hold->assertion);
+    hold->assertion = next;
+    hold->pulse = pulse;
+    return 1;
+}
+
 static NSString *sleepBlocker(NSDictionary *byProcess) {
     if (!byProcess) return @"unknown";
     for (NSArray *list in byProcess.allValues) {

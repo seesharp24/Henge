@@ -107,7 +107,7 @@ enum Sharing {
     /// While a Mac runs: what is copied on the Mac is copied here too (text, rich text, links, images); with
     /// sendCopiesKey, what is copied here goes to the Mac; this device's status goes to the helper's menu; and a pause
     /// the helper asks for goes where the Home Screen's Pause Mac goes.
-    @MainActor static func bridge() async {
+    @MainActor static func bridge(keepAwake: @MainActor () -> Bool = { false }) async {
         UIDevice.current.isBatteryMonitoringEnabled = true
         var sentChange = UIPasteboard.general.changeCount
         pastedChange = nil
@@ -201,7 +201,7 @@ enum Sharing {
                 if percent >= 0 && state != .unknown {
                     henge_vm_set_battery(percent, state == .unplugged ? 0 : 1, state == .charging ? 1 : 0, state == .full ? 1 : 0)
                 }
-                henge_share_set_status(statusJSON(busy: busy, battery: exactBattery))
+                henge_share_set_status(statusJSON(busy: busy, battery: exactBattery, keepAwake: keepAwake()))
             }
             tick += 1
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -209,7 +209,7 @@ enum Sharing {
     }
 
     /// For the helper's menu (tools/henge-helper.m reads these keys).
-    @MainActor static func statusJSON(busy: Double, battery exact: Int?) -> String {
+    @MainActor static func statusJSON(busy: Double, battery exact: Int?, keepAwake: Bool = false) -> String {
         let device = UIDevice.current
         var status: [String: Any] = [:]
         if let exact { status["battery"] = exact }
@@ -239,6 +239,11 @@ enum Sharing {
         status["controls"] = controlsHidden ? "hidden" : "shown"
         status["autoHide"] = UserDefaults.standard.bool(forKey: autoHideKey)
         if let shutDownRequest { status["shutDown"] = shutDownRequest }
+        // Change the value periodically on the existing status connection. A
+        // frozen status must not renew the Mac's temporary idle assertion.
+        if keepAwake && UIApplication.shared.applicationState == .active && shutDownRequest == nil {
+            status["keepAwake"] = 1 + Int(ProcessInfo.processInfo.systemUptime / 15)
+        }
         if let sleepCheck { status["sleepCheck"] = sleepCheck }
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)

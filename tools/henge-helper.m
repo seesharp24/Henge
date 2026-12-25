@@ -138,6 +138,7 @@ static NSString *statusPath(unsigned long seq) {
     unsigned long seq = 0;
     NSString *shutDownDone = nil; /* the iPad's request, once acted on */
     NSNumber *checked = nil;
+    HengeKeepAwake hold = {0};
     for (;;) @autoreleasepool {
         int status = 0;
         unsigned long now = seq;
@@ -160,6 +161,9 @@ static NSString *statusPath(unsigned long seq) {
             });
             continue;
         }
+        NSNumber *pulse = json[@"keepAwake"];
+        uint64_t keep = !shut && [pulse isKindOfClass:NSNumber.class] ? pulse.unsignedLongLongValue : 0;
+        if (!hengeUpdateKeepAwake(&hold, keep)) NSLog(@"Henge Keep Awake assertion failed");
         NSNumber *check = json[@"sleepCheck"];
         if (!shut && [check isKindOfClass:NSNumber.class] && ![check isEqual:checked]) {
             checked = check;

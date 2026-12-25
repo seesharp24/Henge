@@ -48,6 +48,7 @@ struct SessionView: View {
     @State private var zoomed = false
     @State private var showDetails = false
     @State private var gamingMode: Int32 = -1 // mirrors the running VM, never written to disk
+    @State private var keepMacAwake = false // applies to this running session only
     @State private var controlsHidden = false
     @State private var showRevealHint = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -352,7 +353,12 @@ struct SessionView: View {
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
-        .task { await Sharing.bridge() }
+        .task {
+            await Sharing.bridge {
+                keepMacAwake && activeScene && state == 1 && !guestAsleep &&
+                    !pausing && !pauseWanted && shutDownAsked == nil
+            }
+        }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
@@ -421,7 +427,7 @@ struct SessionView: View {
         let answer = autoSleep.checking ? GuestSleep.Answer(rawValue: henge_share_sleep_answer()) ?? .unknown : .waiting
         let action = autoSleep.update(now: ProcessInfo.processInfo.systemUptime, input: henge_vm_input_serial(), power: power,
                                       batteryMinutes: guestSleep ? batteryMinutes : 0, pluggedMinutes: pluggedMinutes,
-                                      answer: answer, display: panel)
+                                      answer: answer, display: panel, keepAwake: keepMacAwake)
         if !autoSleep.checking { Sharing.cancelSleepCheck() }
         if before != autoSleep.blocker, let sleepMessage { HengeLog.log("sleep", sleepMessage) }
         if !allowed && autoSleep.allowLock {
@@ -525,9 +531,11 @@ struct SessionView: View {
                 Spacer(minLength: 0)
                 pasteTool
                 Spacer(minLength: 0)
-                tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
-                Spacer(minLength: 0)
-                gamingAndDetails(tint: Desk.text, compact: layout.pad.width < 352, spaced: true)
+                if layout.pad.width >= 308 {
+                    tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
+                    Spacer(minLength: 0)
+                }
+                sessionTools(tint: Desk.text, width: layout.pad.width, spaced: true)
                 Spacer(minLength: 0)
                 tool("pause.fill", "Pause") { pauseTapped() }
                 Spacer(minLength: 0)
@@ -618,7 +626,7 @@ struct SessionView: View {
     }
 
     private func controlInset(_ width: CGFloat, limit: CGFloat) -> CGFloat {
-        let buttons: CGFloat = width < 352 ? 7 : 8
+        let buttons: CGFloat = width < 308 ? 6 : width < 352 ? 7 : width < 396 ? 8 : 9
         return max(0, min(limit, (width - buttons * 44) / 2))
     }
 
@@ -636,19 +644,61 @@ struct SessionView: View {
             : "Gaming Mode off, automatic CPU priority restored")
     }
 
-    @ViewBuilder private func gamingAndDetails(tint: Color, compact: Bool, spaced: Bool) -> some View {
+    private var canToggleAwake: Bool {
+        state == 1 && !pausing && !pauseWanted && !guestAsleep && shutDownAsked == nil
+    }
+
+    private func toggleKeepAwake() {
+        guard canToggleAwake else { return }
+        // Both the toolbar and the compact menu cancel the pending sleep ticket
+        // and start a fresh interval via resetAutoSleep() before this action.
+        keepMacAwake.toggle()
+        HengeLog.log("sleep", keepMacAwake
+            ? "Keep Awake on for this session"
+            : "Keep Awake off, automatic sleep restored")
+    }
+
+    @ViewBuilder private func sessionTools(tint: Color, width: CGFloat, spaced: Bool) -> some View {
         let on = gamingMode == 1
         let icon = on ? "gamecontroller.fill" : "gamecontroller"
         let status = gamingMode < 0 ? "Unavailable" : (on ? "On" : "Off")
-        if compact {
+        let cup = keepMacAwake ? "cup.and.saucer.fill" : "cup.and.saucer"
+        let awakeAction = keepMacAwake ? "Turn Off Keep Awake" : "Turn On Keep Awake"
+        let compact = width < 352
+        if !compact {
+            tool(icon, "Gaming Mode", tint: on ? Desk.accentLight : tint, action: toggleGamingMode)
+                .background(Circle().fill(Desk.accentLight.opacity(on ? 0.18 : 0)).frame(width: 38, height: 38))
+                .accessibilityValue(Text(status))
+                .help(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode")
+                .disabled(!canToggleGaming)
+            if spaced { Spacer(minLength: 0) }
+        }
+        if width < 396 {
             Menu {
+                if width < 308 {
+                    Button {
+                        resetAutoSleep()
+                        zoomed.toggle()
+                    } label: {
+                        Label(zoomed ? "Zoom out" : "Zoom in", systemImage: zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                    }
+                }
+                if compact {
+                    Button {
+                        resetAutoSleep()
+                        toggleGamingMode()
+                    } label: {
+                        Label(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode", systemImage: icon)
+                    }
+                    .disabled(!canToggleGaming)
+                }
                 Button {
                     resetAutoSleep()
-                    toggleGamingMode()
+                    toggleKeepAwake()
                 } label: {
-                    Label(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode", systemImage: icon)
+                    Label(awakeAction, systemImage: cup)
                 }
-                .disabled(!canToggleGaming)
+                .disabled(!canToggleAwake)
                 Button {
                     resetAutoSleep()
                     showDetails = true
@@ -656,20 +706,21 @@ struct SessionView: View {
                     Label("Details", systemImage: "info.circle")
                 }
             } label: {
-                Image(systemName: on ? icon : "ellipsis.circle")
+                Image(systemName: keepMacAwake ? cup : (compact && on ? icon : "ellipsis.circle"))
                     .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(on ? Desk.accentLight : tint)
+                    .foregroundStyle(keepMacAwake || (compact && on) ? Desk.accentLight : tint)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("Gaming Mode and Details")
-            .accessibilityValue(Text(status))
+            .accessibilityLabel("Session controls and Details")
+            .accessibilityValue(Text("Gaming Mode \(status), Keep Awake \(keepMacAwake ? "On" : "Off")"))
         } else {
-            tool(icon, "Gaming Mode", tint: on ? Desk.accentLight : tint, action: toggleGamingMode)
-                .background(Circle().fill(Desk.accentLight.opacity(on ? 0.18 : 0)).frame(width: 38, height: 38))
-                .accessibilityValue(Text(status))
-                .help(on ? "Turn Off Gaming Mode" : "Turn On Gaming Mode")
-                .disabled(!canToggleGaming)
+            tool(cup, "Keep Awake", tint: keepMacAwake ? Desk.accentLight : tint, action: toggleKeepAwake)
+                .background(Circle().fill(Desk.accentLight.opacity(keepMacAwake ? 0.18 : 0)).frame(width: 38, height: 38))
+                .accessibilityValue(Text(keepMacAwake ? "On" : "Off"))
+                .accessibilityHint("Keeps the Mac running while Henge is in front, even on battery.")
+                .help(Text(awakeAction))
+                .disabled(!canToggleAwake)
             if spaced { Spacer(minLength: 0) }
             tool("info.circle", "Details", tint: tint) { showDetails = true }
         }
@@ -691,13 +742,15 @@ struct SessionView: View {
     @ViewBuilder private func floatingControls(_ layout: Layout) -> some View {
         let landscape = layout.touch.width > layout.touch.height
         let top = layout.insets.top + (landscape ? 8 : 6)
-        let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
+        let pill = HStack(spacing: layout.touch.width < 460 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
             pasteTool
-            tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
-            gamingAndDetails(tint: .white, compact: layout.touch.width < 352, spaced: false)
-            if layout.touch.width >= 377 {
+            if layout.touch.width >= 308 {
+                tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+            }
+            sessionTools(tint: .white, width: layout.touch.width, spaced: false)
+            if layout.touch.width >= 421 {
                 Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
             }
             tool("pause.fill", "Pause", tint: .white) { pauseTapped() }
@@ -918,6 +971,12 @@ struct SessionView: View {
                 }
                 PhotoExportSection(macName: mac.name)
                 Section("Henge Helper") {
+                    if keepMacAwake {
+                        Text(helperVersion != nil && helperVersion == Sharing.bundledHelperVersion
+                             ? "Keep Awake is on while Henge is in front. The Mac display can still turn off."
+                             : "Keep Awake has stopped Henge’s timer. The Mac can still sleep on its own until Henge Helper is up to date and running.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")
                     if let helperVersion {
                         LabeledContent("Version", value: helperVersion)
@@ -1007,6 +1066,7 @@ struct SessionView: View {
     }
 
     private func run() async {
+        keepMacAwake = false
         error = nil
         state = 0
         userCode = false

@@ -68,9 +68,11 @@ struct GuestSleep {
     var saveOnExit: Bool { allowLock || blocker == .system || blocker == .display }
 
     mutating func update(now: TimeInterval, input: UInt64, power: Power, batteryMinutes: Int, pluggedMinutes: Int,
-                         answer: Answer = .waiting, display: Display = .on) -> Action {
+                         answer: Answer = .waiting, display: Display = .on, keepAwake: Bool = false) -> Action {
         let minutes = power == .battery ? batteryMinutes : power == .plugged ? pluggedMinutes : 0
-        if input != self.input || power != self.power || (minutes <= 0 && display == .on) {
+        // A zero deadline alone still allows a dark display to enable Auto-Lock.
+        // Clearing both decisions also invalidates a late answer to a previous check.
+        if keepAwake || input != self.input || power != self.power || (minutes <= 0 && display == .on) {
             self = GuestSleep()
             self.input = input
             self.power = power

@@ -56,7 +56,43 @@ struct GuestSleepTests {
         precondition(step(10901, .clear) == .none && !policy.allowLock)
         precondition(step(10961, battery: 1) == .askToSleep)
         testDisplaySleep()
+        testKeepAwake()
         print("Guest sleep policy passed")
+    }
+
+    static func testKeepAwake() {
+        var policy = GuestSleep()
+        func step(_ time: TimeInterval, _ hold: Bool, _ answer: GuestSleep.Answer = .waiting,
+                  _ display: GuestSleep.Display = .on, _ power: GuestSleep.Power = .battery) -> GuestSleep.Action {
+            policy.update(now: time, input: 0, power: power, batteryMinutes: 5, pluggedMinutes: 15,
+                          answer: answer, display: display, keepAwake: hold)
+        }
+        func checkHeld() {
+            precondition(!policy.checking && policy.blocker == nil && !policy.allowLock && !policy.saveOnExit)
+            precondition(policy.keepScreenAwake(asleep: false, recovery: .none, lockDuringSleep: true))
+        }
+        precondition(step(0, false) == .none && step(300, false) == .askToSleep)
+        precondition(step(301, true, .clear) == .none)
+        checkHeld()
+        precondition(step(1000, true, .clear, .checkHelper) == .none)
+        precondition(step(1011, true, .clear, .quietWithoutHelper) == .none)
+        precondition(step(1800, true, .clear, .quietWithoutHelper) == .none)
+        checkHeld()
+        precondition(step(1801, true, .waiting, .on, .plugged) == .none)
+        precondition(step(5801, true, .clear, .checkHelper, .plugged) == .none)
+        precondition(step(6000, true, .clear, .on, .battery) == .none)
+        checkHeld()
+        // The control calls resetAutoSleep on both transitions.
+        policy = GuestSleep()
+        precondition(step(6100, false) == .none && step(6399, false) == .none)
+        precondition(step(6400, false) == .askToSleep && step(6401, false, .clear) == .none)
+        precondition(policy.allowLock && step(6461, false) == .checkBeforeSave)
+        precondition(step(6462, true, .clear) == .none)
+        checkHeld()
+        // Manual Mac sleep still uses the recovery policy.
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .saving, lockDuringSleep: true))
+        precondition(!policy.keepScreenAwake(asleep: true, recovery: .saved, lockDuringSleep: true))
+        print("Keep Awake passed on battery and AC, including display lock and pending checks")
     }
 
     static func testDisplaySleep() {

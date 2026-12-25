@@ -24,6 +24,14 @@ int main(void) {
         NSString *answer = checkSleepAssertions();
         IOPMAssertionRelease(token);
         assert([answer isEqual:@"system"] || [answer isEqual:@"display"]);
+        HengeKeepAwake hold = {0};
+        assert(hengeUpdateKeepAwake(&hold, 1));
+        IOPMAssertionID first = hold.assertion;
+        assert(first != kIOPMNullAssertionID);
+        assert(hengeUpdateKeepAwake(&hold, 1) && hold.assertion == first);
+        assert(hengeUpdateKeepAwake(&hold, 2) && hold.pulse == 2 && hold.assertion != first);
+        assert(hengeUpdateKeepAwake(&hold, 0) && hold.assertion == kIOPMNullAssertionID);
+        assert(hengeUpdateKeepAwake(&hold, 0));
         puts("Guest power assertions passed");
     }
 }
