@@ -11,7 +11,7 @@ export CARGO_TARGET_DIR="$stage/target" HENGE_EMP_KEYS="$ios/build/emproxy/profi
 unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET
 test -s "$HENGE_EMP_KEYS/server_privatekey" || { echo "Run build_emproxy.sh first"; exit 1; }
 cp "$ios/install-pilot/Cargo.toml" "$stage/"
-cp "$ios/install-pilot/src/lib.rs" "$ios/install-pilot/src/file_test.rs" "$stage/src/"
+cp "$ios/install-pilot/src/lib.rs" "$ios/install-pilot/src/update.rs" "$stage/src/"
 # Read the pinned source object. Do not write to the Husk cache or use uncommitted code.
 git -C "$husk" show "$rev:src/rppairing-ios/src/lib.rs" > "$stage/src/husk.rs"
 test "$(git hash-object "$stage/src/husk.rs")" = e01a7501cd1fafbf52d48c799ed269af0a254e71
@@ -30,4 +30,4 @@ IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --locked --release --lib --target aa
 lib="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libhenge_pilot.a"
 test -s "$lib"
 cp "$lib" "$ios/deps/lib/libhenge_pilot.a"
-echo 'Henge Install Pilot 3 / device library built'
+echo 'Henge Install Pilot 4 / device library built'

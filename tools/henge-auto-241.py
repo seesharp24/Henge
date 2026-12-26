@@ -5,6 +5,8 @@
   python3 -I henge-auto-241.py --inventory MyApp.ipa  # local, no account access
   python3 -I henge-auto-241.py --inspect-file-test  # Pilot 3 read-only lookup
   python3 -I henge-auto-241.py --update --offline ~/HengeFileTest241-v2.ipa
+  python3 -I henge-auto-241.py --inspect-app com.seesharp24.HengeShareTest241
+  python3 -I henge-auto-241.py --update --offline --from-build 1 ~/HengeShareTest241-v2.ipa
   python3 -I henge-auto-241.py --connect    # verify Apple access, save local settings
   python3 -I henge-auto-241.py --check      # read-only plan for a new test app
   python3 -I henge-auto-241.py --sample     # compile, provision, sign and ask Henge to install
@@ -26,6 +28,9 @@ fixture with its own explicit child profile. Loose dylibs remain unsupported.
 Frameworks have no profile. --inventory works without setup.
 Default installs use Pilot 2's new-app transport. Pilot 3 upgrades require both
 --update and --offline, and only accept File Test build 1 to 2. 64 MiB max.
+Pilot 4 supports other development apps with --update --offline --from-build.
+Specify the exact installed CFBundleVersion. Only increasing numeric builds
+are accepted. Both Check and Update need confirmation in Henge. Back up first.
 """
 import argparse, base64, binascii, datetime, fcntl, getpass, hashlib, http.client
 import json, os, plistlib, re, secrets, shutil, ssl, stat, subprocess as sp, sys
@@ -533,17 +538,49 @@ def check_v2(path):
         return hashlib.sha256(z.read(asset)).hexdigest()[:12]
 
 
-def send_update(path):
-    print("File Test update / compare the new resource on launch /", check_v2(path), flush=True)
-    if send(path, phase="prepare"):
+def check_target(bid):
+    name = bid.lower()
+    need(len(bid) <= 180 and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bid)
+         and name not in ("com.henge.app", "com.apple", PROBE.lower())
+         and not name.startswith(("com.apple.", "com.henge.app.")),
+         "Invalid or protected app ID. Henge, Henge Probe and Apple IDs are excluded.")
+
+
+def build_number(value):
+    need(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,8}(?:\.(?:0|[1-9][0-9]{0,8})){0,2}", value),
+         "Use a positive build number with up to three numeric components and no leading zeros.")
+    return (tuple(map(int, value.split("."))) + (0, 0))[:3]
+
+
+def update_build(path, previous):
+    bid, folder, exe, _ = validate_input(path)
+    check_target(bid)
+    need(bid.lower() != FILE_TEST.lower(), "File Test uses its dedicated update without --from-build.")
+    need(bid.lower() not in (SHARE_APP.lower(), SHARE_ID.lower()) or bid == SHARE_APP,
+         "Update the original containing Share app and its extension together.")
+    with zipfile.ZipFile(path) as z:
+        candidate = plistlib.loads(z.read(folder + "/Info.plist")).get("CFBundleVersion")
+        need(build_number(candidate) > build_number(previous), "Update requires a newer CFBundleVersion.")
+        need(0 < z.getinfo(folder + "/" + exe).file_size <= 16 * 1024 * 1024,
+             "Pilot 4 updates support main executables up to 16 MiB.")
+    return candidate
+
+
+def send_update(path, previous=None):
+    transition = {}
+    if previous is None:
+        print("File Test update / compare the new resource on launch /", check_v2(path), flush=True)
+    else:
+        transition = dict(previous=previous, candidate=update_build(path, previous))
+    if send(path, phase="prepare", transition=transition):
         return 1
     try:
-        return send(path, phase="upgrade")
+        return send(path, phase="upgrade", transition=transition)
     except (OSError, http.client.HTTPException) as exc:
-        raise ValueError("Update connection lost. Inspect File Test before retrying.") from exc
+        raise ValueError("Update connection lost. Inspect the installed build before retrying.") from exc
 
 
-def send(path=None, *, inspect=False, phase=None):
+def send(path=None, *, inspect=False, phase=None, transition=None):
     token=secrets.token_hex(16)
     ipa="HengeInstall-"+token+".ipa"
     reply="HengeInstall-"+token+".reply"
@@ -552,8 +589,13 @@ def send(path=None, *, inspect=False, phase=None):
     expected = "OK INSTALL VERIFIED" if path else "OK PROBE VERIFIED"
     if inspect:
         need(path is None, "Inspection takes no archive.")
-        bid, op, expected = FILE_TEST, "inspect-file-test-v1", "OK FILE TEST LOOKUP / "
-        print("Inspect File Test / requires Pilot 3 / no installation", flush=True)
+        if inspect is True:
+            bid, op, expected = FILE_TEST, "inspect-file-test-v1", "OK FILE TEST LOOKUP / "
+            print("Inspect File Test / requires Pilot 3 / no installation", flush=True)
+        else:
+            check_target(inspect)
+            bid, op, expected = inspect, "inspect-app-v2", "OK APP LOOKUP / "
+            print("Inspect", bid, "/ requires Pilot 4 / no installation", flush=True)
     if path:
         bid,_,_,hasprofile=validate_input(path)
         need(hasprofile,"Signed IPA missing its profile.")
@@ -561,13 +603,22 @@ def send(path=None, *, inspect=False, phase=None):
         n=path.stat().st_size
         label = "New install"
         if phase:
-            need(bid == FILE_TEST and phase in ("prepare", "upgrade"), "Invalid update target or phase.")
-            op = phase + "-file-test-v1"
-            expected = "OK FILE TEST READY / " if phase == "prepare" else "OK UPDATE VERIFIED / "
-            label = "Check only" if phase == "prepare" else "Update 1 -> 2"
+            need(phase in ("prepare", "upgrade"), "Invalid update phase.")
+            if transition:
+                old, new = transition["previous"], transition["candidate"]
+                need(update_build(path, old) == new, "Update build changed.")
+                op = phase + "-update-v2"
+                status = "UPDATE READY" if phase == "prepare" else "UPDATE VERIFIED"
+                expected = f"OK {status} / build {old} to {new} / "
+                label = ("Check only" if phase == "prepare" else "Update") + f" {old} -> {new}"
+            else:
+                need(bid == FILE_TEST, "Invalid File Test target.")
+                op = phase + "-file-test-v1"
+                expected = "OK FILE TEST READY / " if phase == "prepare" else "OK UPDATE VERIFIED / "
+                label = "Check only" if phase == "prepare" else "Update 1 -> 2"
         print(f"{label} / {bid} / {n} bytes / SHA-256 prefix {sha[:16]}",flush=True)
     need(guest_http("HEAD",REQUEST)[0]==404,"A request is pending. Wait or remove only a stale HengeInstall.request from Shared.")
-    req=json.dumps({"id":token,"op":op,"bundle":bid,"size":n,"digest":sha}).encode()
+    req=json.dumps({"id":token,"op":op,"bundle":bid,"size":n,"digest":sha,**(transition or {})}).encode()
     posted=False
     try:
         if path:
@@ -583,11 +634,13 @@ def send(path=None, *, inspect=False, phase=None):
             grace = 8 if inspect or phase == "prepare" else 38
             if code==404 and not previous and time.monotonic()-start<grace:continue
             if phase == "prepare" and code==404:
-                raise ValueError("File Test updates need Pilot 3. No update was requested.")
+                host = "Pilot 4" if transition else "Pilot 3 or later"
+                raise ValueError(f"Check needs a running {host} host. No update was requested.")
             if inspect and code==404:
-                raise ValueError("File Test inspection needs a running Pilot 3 host. No installation requested.")
+                host = "Pilot 3 or later" if inspect is True else "Pilot 4"
+                raise ValueError(f"Inspection needs a running {host} host. No installation requested.")
             if phase == "upgrade" and code != 200:
-                raise ValueError("Update outcome unknown. Inspect File Test before retrying.")
+                raise ValueError("Update outcome unknown. Inspect the installed build before retrying.")
             need(code==200,"No response. Check that the pilot Henge build is running and its dialogs are closed.")
             text=raw.decode("utf-8",errors="replace").strip()
             need(text.isprintable(),"Invalid control response.")
@@ -1143,16 +1196,19 @@ def target(args, root):
                 dst.write(chunk)
         bid, folder, exe, embedded = validate_input(local)
         need(not embedded, "This command expects an unsigned app. Use the original Pilot 2 guest command for signed IPAs.")
-        need(bid.lower() not in ("com.henge.app", PROBE.lower()) and not bid.lower().startswith("com.apple."),
-             "Choose a separate ID for a new app. Existing Henge, Henge Probe and Apple app IDs are excluded.")
+        check_target(bid)
         need(isinstance(exe, str), "Invalid main executable.")
         if args.update:
-            check_v2(local)
+            if args.from_build is None:
+                need(bid == FILE_TEST, "Pilot 4 updates require --from-build with the exact installed build.")
+                check_v2(local)
+            else:
+                update_build(local, args.from_build)
         with zipfile.ZipFile(local) as z:
             bundles, share = framework_layout(z, folder)
             need(share == (bid == SHARE_APP), "Expected the Share fixture and its child bundle ID.")
-            if bundles or share or args.inventory:
-                need(not args.update and not (bundles and bid.casefold() == FILE_TEST.casefold()),
+            if bundles or share or args.inventory or (args.update and args.from_build is not None):
+                need(not (bundles and bid.casefold() == FILE_TEST.casefold()),
                      "File Test updates cannot contain embedded frameworks.")
                 app = extract_framework_app(z, root, folder, exe, bundles, share)
             else:
@@ -1202,13 +1258,19 @@ def run_auto(args):
         need(validate_input(path)[0] == bid, "Bundle ID changed during signing.")
         if args.update:
             claims = run(["/usr/bin/codesign", "-d", "--entitlements", ":-", app], "Verify signed identity")
-            need(plistlib.loads(claims) == ent, "Signed File Test claims differ from the matched profile.")
-            check_v2(path)
+            need(plistlib.loads(claims) == ent, "Signed app claims differ from the matched profile.")
+            if args.from_build is None:
+                check_v2(path)
+            else:
+                new = update_build(path, args.from_build)
+                need(new == plistlib.loads((app / "Info.plist").read_bytes())["CFBundleVersion"],
+                     "Build changed during repacking.")
+                print(f"Pilot 4 / expected build {args.from_build} -> signed build {new}", flush=True)
         print("SIGN OK / verified the signed app.", flush=True)
         if args.sign_only:
             print("SIGN TEST OK / temporary signed IPA discarded. No install requested.")
             return 0
-        return send_update(path) if args.update else send(path)
+        return send_update(path, args.from_build) if args.update else send(path)
 
 
 def main():
@@ -1216,7 +1278,9 @@ def main():
                                  allow_abbrev=False)
     ap.add_argument("ipa", nargs="?", type=Path, help="path to an unsigned iOS app")
     ap.add_argument("--inventory", action="store_true", help="inspect an unsigned arm64 IPA locally without credentials")
-    ap.add_argument("--update", action="store_true", help="Pilot 3 File Test 1 -> 2 only, requires --offline")
+    ap.add_argument("--update", action="store_true", help="explicit in-place upgrade, requires --offline")
+    ap.add_argument("--from-build", help="Pilot 4 expected installed build, required except for File Test")
+    ap.add_argument("--inspect-app", metavar="ID", help="Pilot 4 read-only lookup of one installed user app")
     ap.add_argument("--inspect-file-test", action="store_true", help="Pilot 3 read-only File Test lookup")
     ap.add_argument("--connect", action="store_true", help="one-time account check and guest setup")
     ap.add_argument("--key", type=Path, help="guest-local AuthKey_ID.p8 (default one in Downloads)")
@@ -1235,8 +1299,15 @@ def main():
             target(a, Path(temp))
         print("INVENTORY OK / no provisioning, signing or installation.")
         return 0
+    if a.inspect_app is not None:
+        if len(sys.argv) != 3 or sys.argv[1] != "--inspect-app":
+            ap.error("--inspect-app takes only a bundle ID")
+        check_target(a.inspect_app)
+        return send(inspect=a.inspect_app)
+    if a.from_build is not None and not a.update:
+        ap.error("--from-build requires --update")
     if a.update and (not a.ipa or not a.offline or a.connect or a.sample or a.inspect_file_test):
-        ap.error("--update requires --offline and the unsigned File Test v2 IPA")
+        ap.error("--update requires --offline and an unsigned IPA")
     if a.inspect_file_test:
         if len(sys.argv) != 2:
             ap.error("--inspect-file-test takes no other arguments")

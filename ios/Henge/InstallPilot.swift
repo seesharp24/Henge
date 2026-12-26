@@ -36,7 +36,7 @@ private enum InstallPilotThread {
 @MainActor final class InstallPilot: ObservableObject {
     static let shared = InstallPilot()
     static var verifiedPort: UInt16?
-    static let marker = "Henge Install Pilot 3"
+    static let marker = "Henge Install Pilot 4"
     @Published var pending: Request?
     @Published private(set) var running = false
     // A successful preflight authorizes only offering a second, explicit prompt.
@@ -49,27 +49,60 @@ private enum InstallPilotThread {
         let bundle: String
         let digest: String
         let size: Int
+        var previous: String?
+        var candidate: String?
         var probe: Bool { op == "probe" }
-        var inspection: Bool { op == "inspect-file-test-v1" }
-        var prepare: Bool { op == "prepare-file-test-v1" }
-        var update: Bool { op == "upgrade-file-test-v1" }
+        var inspection: Bool { op == "inspect-file-test-v1" || op == "inspect-app-v2" }
+        var prepare: Bool { op == "prepare-file-test-v1" || op == "prepare-update-v2" }
+        var update: Bool { op == "upgrade-file-test-v1" || op == "upgrade-update-v2" }
+        var general: Bool { op == "prepare-update-v2" || op == "upgrade-update-v2" }
         var hasArchive: Bool { !probe && !inspection }
+        private static func build(_ value: String?) -> [Int]? {
+            guard let value else { return nil }
+            let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+            guard (1...3).contains(parts.count) else { return nil }
+            var result = [0, 0, 0]
+            for (i, part) in parts.enumerated() {
+                guard (1...9).contains(part.utf8.count), let n = Int(part), n >= 0,
+                      String(n) == part else { return nil }
+                result[i] = n
+            }
+            return result[0] > 0 ? result : nil
+        }
+        func protectsHost(_ own: String) -> Bool {
+            let name = bundle.lowercased()
+            return [own.lowercased(), "com.henge.app", "com.apple"].contains {
+                name == $0 || name.hasPrefix($0 + ".")
+            } || (op != "install" && name == "com.seesharp24.hengeprobe241")
+        }
         var valid: Bool {
             let hex = CharacterSet(charactersIn: "0123456789abcdef")
             guard id.utf8.count == 32 && id.unicodeScalars.allSatisfy({ hex.contains($0) }) else { return false }
+            let fixture = "com.seesharp24.HengeFileTest241"
+            if general {
+                guard bundle.lowercased() != fixture.lowercased(),
+                      let old = Self.build(previous), let new = Self.build(candidate),
+                      old.lexicographicallyPrecedes(new) else { return false }
+            } else if previous != nil || candidate != nil { return false }
             if probe { return bundle.isEmpty && digest.isEmpty && size == 0 }
-            if inspection { return bundle == "com.seesharp24.HengeFileTest241" && size == 0 && digest.isEmpty }
             let legal = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
-            let fixture = (prepare || update) && bundle == "com.seesharp24.HengeFileTest241"
-            return (op == "install" || fixture) && (1...67108864).contains(size) &&
-                digest.utf8.count == 64 && digest.unicodeScalars.allSatisfy({ hex.contains($0) }) &&
-                (3...180).contains(bundle.utf8.count) && bundle.unicodeScalars.allSatisfy({ legal.contains($0) })
+            let parts = bundle.split(separator: ".", omittingEmptySubsequences: false)
+            guard (3...180).contains(bundle.utf8.count), bundle.unicodeScalars.allSatisfy({ legal.contains($0) }),
+                  parts.count >= 2, !parts.contains(""), !protectsHost("com.henge.app") else { return false }
+            if inspection { return (op == "inspect-app-v2" || bundle == fixture) && size == 0 && digest.isEmpty }
+            return (op == "install" || general || ((prepare || update) && bundle == fixture)) &&
+                (1...67108864).contains(size) && digest.utf8.count == 64 &&
+                digest.unicodeScalars.allSatisfy({ hex.contains($0) })
         }
         func matches(_ prior: Request) -> Bool {
-            update && prior.prepare && prior.bundle == bundle && prior.size == size &&
+            update && prior.prepare && prior.general == general &&
+                prior.previous == previous && prior.candidate == candidate &&
+                prior.bundle == bundle && prior.size == size &&
                 prior.digest == digest && prior.id != id
         }
         var title: String {
+            if op == "inspect-app-v2" { return "Inspect installed app" }
+            if general { return prepare ? "Check app update" : "Update app in place?" }
             if inspection { return "Inspect File Test" }
             if prepare { return "Check File Test update" }
             if update { return "Update File Test in place?" }
@@ -82,12 +115,21 @@ private enum InstallPilotThread {
         var prompt: String {
             if prepare || update {
                 let info = "\(bundle)\n\(size) bytes\nSHA-256 prefix  \(digest.prefix(16))"
+                if general, let previous, let candidate {
+                    if prepare {
+                        return "Check build \(previous) → \(candidate) and signing identity? This makes no changes to the app.\n\n\(info)"
+                    }
+                    return "Installed build \(previous) → build \(candidate)\nTeam and application ID matched.\n\n\(info)\n\nCompare with Terminal. Back up important app data first."
+                }
                 if prepare {
                     return "Compare the signed IPA with installed build 1? This check makes no changes to the app.\n\n\(info)"
                 }
                 return "Installed build 1 → build 2 (1.1)\nTeam and application ID matched.\n\n\(info)\n\nCompare with Terminal. Record your taps first. Data retention is untested."
             }
             if inspection {
+                if op == "inspect-app-v2" {
+                    return "Check the installed build and identity fields for \(bundle)? Only a summary returns to the Mac. No app will be changed."
+                }
                 return "Check the installed File Test build and signing fields on this iPad? Only a summary returns to the Mac. No app will be changed."
             }
             if probe {
@@ -124,10 +166,14 @@ private enum InstallPilotThread {
         do { try fm.removeItem(at: url) } catch { return }
         let prior = prepared
         prepared = nil
+        guard let own = Bundle.main.bundleIdentifier, !request.protectsHost(own) else {
+            request.reply("STOP Henge and its helper are protected")
+            return
+        }
         if request.update {
             guard let prior, request.matches(prior.request),
                   ProcessInfo.processInfo.systemUptime - prior.time < 60 else {
-                request.reply("STOP Missing, expired or mismatched File Test preflight")
+                request.reply("STOP Missing, expired or mismatched update preflight")
                 return
             }
         }
@@ -148,7 +194,7 @@ private enum InstallPilotThread {
     func start(_ r: Request) {
         pending = nil
         guard !running, r.valid, ProcessInfo.processInfo.systemUptime - offeredAt < 76,
-              let port = Self.verifiedPort, let own = Bundle.main.bundleIdentifier,
+              let port = Self.verifiedPort, let own = Bundle.main.bundleIdentifier, !r.protectsHost(own),
               henge_vm_state() == 1, henge_vm_sleeping() == 0, JITBootstrap.isLive,
               UIApplication.shared.applicationState == .active else {
             r.reply("STOP Start with Henge in front, JIT on and the Mac running")
@@ -156,16 +202,17 @@ private enum InstallPilotThread {
         }
         running = true
         HengeLog.log("install", Self.marker + " started " + r.op)
-        r.reply("WAIT Starting the Henge Install Pilot 3 worker")
+        r.reply("WAIT Starting the Henge Install Pilot 4 worker")
         Task { @MainActor in
             defer { running = false }
             let result = await InstallPilotThread.run { bytes in
-                let stack = "Pilot 3 worker \(bytes / 1024) KiB"
+                let stack = "Pilot 4 worker \(bytes / 1024) KiB"
                 r.reply("WAIT \(stack) / checking local WireGuard, pairing and services")
                 return Self.worker(r, port: port, own: own) + " / " + stack
             }
             let live = henge_vm_state() == 1 && henge_vm_sleeping() == 0 && JITBootstrap.isLive
-            if live && r.prepare && result.hasPrefix("OK FILE TEST READY / ") {
+            let ready = r.general ? "OK UPDATE READY / " : "OK FILE TEST READY / "
+            if live && r.prepare && result.hasPrefix(ready) {
                 prepared = (r, ProcessInfo.processInfo.systemUptime)
             }
             let final = result + (live ? " / VM running, JIT live" : " / CHECK VM or JIT state")
@@ -194,7 +241,8 @@ private enum InstallPilotThread {
         let path = r.hasArchive ? privateURL.path : ""
         let rc: Int32 = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int32 in
             henge_pilot_run(raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
-                port, own, r.op, UInt64(r.size), path, r.bundle, r.digest, r.id, &reply, 512)
+                port, own, r.op, UInt64(r.size), path, r.bundle, r.digest, r.id,
+                r.previous ?? "", r.candidate ?? "", &reply, 512)
         }
         let message = String(cString: reply)
         return (rc == 0 ? "OK " : "STOP ") + (message.isEmpty ? "Pilot worker failed" : message) + " / internal EMProxy"
@@ -216,7 +264,7 @@ private enum InstallPilotThread {
             }
             .onDisappear { if let request = pilot.pending { pilot.cancel(request) } }
             .alert(item: $pilot.pending) { request in
-                Alert(title: Text(request.title + " · Pilot 3"),
+                Alert(title: Text(request.title + " · Pilot 4"),
                       message: Text(request.prompt),
                       primaryButton: .default(Text(request.action)) { pilot.start(request) },
                       secondaryButton: .cancel { pilot.cancel(request) })

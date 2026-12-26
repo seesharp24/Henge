@@ -47,6 +47,28 @@ def claims(bid):
     return {TEAM: "TESTTEAM", "application-identifier": "TESTPREFIX." + bid}
 
 
+def export_update_cases(archive, folder):
+    """Feed the optional Rust offline_share_archives test with synthetic signatures only."""
+    folder.mkdir(mode=0o700)
+    with zipfile.ZipFile(archive) as source:
+        for case in ("synthetic-share", "bad-build", "bad-profile", "bad-added", "bad-claims"):
+            with zipfile.ZipFile(folder / (case + ".ipa"), "x") as output:
+                for item in source.infolist():
+                    name = item.filename
+                    if case == "bad-profile" and name.endswith(".appex/embedded.mobileprovision"):
+                        continue
+                    data = source.read(item)
+                    if case == "bad-build" and name.endswith(".appex/Info.plist"):
+                        meta = plistlib.loads(data)
+                        meta["CFBundleVersion"] = "1"
+                        data = plistlib.dumps(meta)
+                    if case == "bad-claims" and name.endswith(".appex/HengeShare"):
+                        data = data.replace(b"TESTTEAM", b"BAD1TEAM")
+                    output.writestr(name, data)
+                if case == "bad-added":
+                    output.writestr("Payload/ShareTest.app/PlugIns/Other.appex/Info.plist", b"unexpected")
+
+
 class Share(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -117,8 +139,15 @@ class Share(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("HENGE_SHARE_FIXTURE"), "set HENGE_SHARE_FIXTURE to owned IPA")
     def test_native_share_archive(self):
         self.args.ipa = Path(os.environ["HENGE_SHARE_FIXTURE"])
+        cases = os.environ.get("HENGE_TEST_SHARE_DIR")
+        if cases:
+            self.args.update = True
+            self.args.from_build = "1"
         _, app = cli["target"](self.args, self.root)
-        cli["sign_and_zip"](app, self.profile, "-", claims(APP), self.root, self.share)
+        signed = cli["sign_and_zip"](app, self.profile, "-", claims(APP), self.root, self.share)
+        if cases:
+            self.assertEqual(cli["update_build"](signed, "1"), "2")
+            export_update_cases(signed, Path(cases))
         child = self.root / "verify/Payload/ShareTest.app" / EXT
         cli["check_claims"](child / "HengeShare", claims(CHILD))
         (child / "Info.plist").write_bytes(b"tamper")

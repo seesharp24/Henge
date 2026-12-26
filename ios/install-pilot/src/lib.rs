@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Foreground pilot. No PIN flow, discovery, app inventory or uninstall. Only File Test 1 -> 2 may upgrade.
+//! Foreground pilot. No PIN flow, discovery, app inventory or uninstall. Explicit updates require two approvals.
 //! The iPad host supplies the existing pairing and a port confirmed by the JIT helper.
 #[cfg(not(test))]
 mod husk;
 #[cfg(not(test))]
 mod peer;
-mod file_test;
+mod update;
 
 use idevice::{
-    RsdService, afc::{AfcClient, opcode::AfcFopenMode},
+    IdeviceError, RsdService, afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
     installation_proxy::InstallationProxyClient as Installer,
     remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native},
     rsd::RsdHandshake, tcp::adapter::Adapter,
@@ -120,30 +120,43 @@ fn classify_install(reason:&str)->&'static str {
     else { "Installation Proxy failed. Check the iPad before retrying" }
 }
 
-fn validate_request(op:&str, bid:&str, own:&str, size:u64, path:&str, hash:&str) -> Check<()> {
-    if !bid.is_empty() && (bid.eq_ignore_ascii_case(own) ||
-        bid.eq_ignore_ascii_case(&format!("{own}.JITHelper")) ||
-        bid.eq_ignore_ascii_case("com.henge.app") || bid.eq_ignore_ascii_case("com.henge.app.JITHelper")) {
-        return Err("Henge and its helper are protected");
+fn validate_request(op:&str, bid:&str, own:&str, size:u64, path:&str, hash:&str,
+                    previous:&str, candidate:&str) -> Check<()> {
+    let name = bid.to_ascii_lowercase();
+    if !name.is_empty() && [own.to_ascii_lowercase(), "com.henge.app".into(), "com.apple".into()]
+        .iter().any(|base| name == *base || name.starts_with(&format!("{base}."))) {
+        return Err("Henge and its helper are protected, as are Apple IDs");
+    }
+    if matches!(op, "prepare-update-v2" | "upgrade-update-v2") {
+        if !update::increasing(previous, candidate) || bid.eq_ignore_ascii_case(update::ID) {
+            return Err("Invalid update target or build transition");
+        }
+    } else if !previous.is_empty() || !candidate.is_empty() {
+        return Err("Unexpected build transition");
+    }
+    if op != "install" && bid.eq_ignore_ascii_case("com.seesharp24.HengeProbe241") {
+        return Err("Probe is protected");
     }
     let archive = (1..=MAX_BYTES).contains(&size) && !path.is_empty() && alnum_id(bid) && hex_id(hash,64);
     match op {
         "probe" if bid.is_empty() && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
-        "inspect-file-test-v1" if bid==file_test::ID && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
-        "install" if archive => Ok(()),
-        "prepare-file-test-v1" | "upgrade-file-test-v1" if archive && bid == file_test::ID => Ok(()),
+        "inspect-file-test-v1" if bid==update::ID && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
+        "inspect-app-v2" if alnum_id(bid) && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
+        "install" | "prepare-update-v2" | "upgrade-update-v2" if archive => Ok(()),
+        "prepare-file-test-v1" | "upgrade-file-test-v1" if archive && bid == update::ID => Ok(()),
         _ => Err("Invalid operation or target"),
     }
 }
 
 struct Job<'a> {
+    previous:&'a str, candidate:&'a str,
     op:&'a str, size:u64, data:&'a [u8], port:u16, own:&'a str, path:&'a str, bid:&'a str, hash:&'a str, nonce:&'a str,
 }
 async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     if !(1..=65536).contains(&j.data.len()) || j.port==0 || !alnum_id(j.own) || !hex_id(j.nonce,32) {
         return Err("Invalid handoff parameters")
     }
-    validate_request(j.op,j.bid,j.own,j.size,j.path,j.hash)?;
+    validate_request(j.op,j.bid,j.own,j.size,j.path,j.hash,j.previous,j.candidate)?;
     let mut input=if j.path.is_empty() {None} else {Some(package(j.path,j.bid,j.own,j.hash)?)};
     if let Some(f)=&input {
         if f.metadata().map_err(|_|"Cannot stat approved file")?.len()!=j.size {
@@ -152,7 +165,10 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     }
     let candidate = match j.op {
         "prepare-file-test-v1" | "upgrade-file-test-v1" =>
-            Some(file_test::candidate(input.as_mut().ok_or("Missing File Test IPA")?)?),
+            Some((update::file_test(input.as_mut().ok_or("Missing File Test IPA")?)?, "1", "2")),
+        "prepare-update-v2" | "upgrade-update-v2" =>
+            Some((update::candidate(input.as_mut().ok_or("Missing update IPA")?, j.bid, j.candidate)?,
+                  j.previous, j.candidate)),
         _ => None,
     };
     step.set("pairing record");
@@ -184,9 +200,13 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     if !j.bid.is_empty(){ids.push(j.bid.to_owned())}
     let apps=inst.get_apps(None,Some(ids)).await.map_err(|_| "Installation Proxy lookup failed")?;
     if !apps.contains_key(j.own) {return Err("Lookup did not confirm this Henge app")}
-    if j.op=="inspect-file-test-v1" {return file_test::inspect(&apps)}
-    if let Some(ent) = &candidate {
-        file_test::check(&apps, ent, "1")?;
+    if j.op=="inspect-file-test-v1" {return update::inspect(&apps)}
+    if j.op=="inspect-app-v2" {return update::inspect_app(&apps, j.bid)}
+    if let Some((ent, old, new)) = &candidate {
+        update::check(&apps, j.bid, ent, old)?;
+        if j.op == "prepare-update-v2" {
+            return Ok(format!("UPDATE READY / build {old} to {new} / team and application ID match"));
+        }
         if j.op == "prepare-file-test-v1" {
             return Ok("FILE TEST READY / build 1 to 2 / team and application ID match".into());
         }
@@ -205,28 +225,37 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
         afc.mk_dir("PublicStaging").await.map_err(|_| "AFC cannot create PublicStaging")?;
     }
     let dst=format!("PublicStaging/Henge-{}.ipa",j.nonce);
-    if afc.get_file_info(&dst).await.is_ok() {return Err("Staging name is already taken")}
+    match afc.get_file_info_raw(&dst).await {
+        Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {}
+        Ok(_) => return Err("Staging name is already taken"),
+        Err(_) => return Err("Cannot confirm unused staging path"),
+    }
     let transaction = async {
         step.set("upload");
         stage(&mut afc,&dst,&mut file).await?;
-        if let Some(ent) = &candidate {
-            step.set("pre-write lookup");
-            let mut verify=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot recheck File Test")?;
-            let current=verify.get_apps(None, Some(vec![file_test::ID.to_owned()])).await
-                .map_err(|_|"Cannot recheck target before update")?;
-            file_test::check(&current, ent, "1")?;
+        step.set("pre-write lookup");
+        let mut verify=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot recheck app")?;
+        let current=verify.get_apps(None, Some(vec![j.own.to_owned(), j.bid.to_owned()])).await
+            .map_err(|_|"Cannot recheck target before writing")?;
+        if !current.contains_key(j.own) {return Err("Cannot reconfirm Henge before writing")}
+        drop(verify);
+        if let Some((ent, old, _)) = &candidate {
+            update::check(&current, j.bid, ent, old)?;
             drop(current);
-            drop(verify);
             let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
             let mut opts=plist::Dictionary::new();
-            opts.insert("CFBundleIdentifier".into(),file_test::ID.into());
+            opts.insert("CFBundleIdentifier".into(),j.bid.into());
             step.set("Upgrade (outcome unknown)");
             install.upgrade(dst.clone(),Some(opts.into())).await.map_err(|e| {
                 let reason=classify_install(&e.to_string());
                 if reason.starts_with("iPadOS") {reason}
-                else {"Update outcome unknown. Inspect File Test before retrying"}
+                else {"Update outcome unknown. Inspect the installed build before retrying"}
             })?;
         } else {
+            if current.keys().any(|x| x.eq_ignore_ascii_case(j.bid)) {
+                return Err("App already installed. Pilot will not update it");
+            }
+            drop(current);
             step.set("installation");
             let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
             install.install(dst.clone(),None).await.map_err(|e|classify_install(&e.to_string()))?;
@@ -235,55 +264,75 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     };
     let result = if candidate.is_some() {
         timeout(Duration::from_secs(100), transaction).await
-            .unwrap_or(Err("Update timed out. Inspect File Test before retrying"))
+            .unwrap_or(Err("Update timed out. Inspect the installed build before retrying"))
     } else {
         transaction.await
     };
     step.set("staging cleanup");
     let removed=timeout(Duration::from_secs(4),afc.remove(&dst)).await;
-    result?;
-    let clean = matches!(removed, Ok(Ok(_)));
     drop(afc);
-    if let Some(ent) = &candidate {
+    // An installer can consume the source. After an inconclusive remove, use
+    // a fresh AFC session to check just this nonce, never enumerate staging.
+    let cleanup = match removed {
+        Ok(Ok(())) => "staging removed",
+        Ok(Err(IdeviceError::Afc(AfcError::ObjectNotFound))) => "staging already absent",
+        failure => {
+            let query = async {
+                let mut fresh = AfcClient::connect_rsd(&mut adapter,&mut rsd).await.ok()?;
+                match fresh.get_file_info_raw(&dst).await {
+                    Ok(_) => Some("staging file still present"),
+                    Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Some("staging absent on recheck"),
+                    Err(_) => None,
+                }
+            };
+            timeout(Duration::from_secs(4),query).await.ok().flatten().unwrap_or(
+                if failure.is_err() {"staging remove timed out, recheck unavailable"}
+                else {"staging remove failed, recheck unavailable"})
+        }
+    };
+    result?;
+    if let Some((ent, old, new)) = &candidate {
         step.set("update verification (outcome unknown)");
         for _ in 0..4 {
             if let Ok(mut check)=Installer::connect_rsd(&mut adapter,&mut rsd).await {
-                if let Ok(apps)=check.get_apps(None,Some(vec![file_test::ID.to_owned()])).await {
-                    if file_test::check(&apps, ent, "2").is_ok() {
-                        let suffix = if clean {""} else {" / staging cleanup unconfirmed"};
-                        return Ok(format!("UPDATE VERIFIED / File Test build 1 to 2 / check taps on iPad{suffix}"));
+                if let Ok(apps)=check.get_apps(None,Some(vec![j.bid.to_owned()])).await {
+                    if update::check(&apps, j.bid, ent, new).is_ok() {
+                        if j.op == "upgrade-file-test-v1" {
+                            return Ok(format!("UPDATE VERIFIED / File Test build 1 to 2 / check taps on iPad / {cleanup}"));
+                        }
+                        return Ok(format!("UPDATE VERIFIED / build {old} to {new} / identity matched / {cleanup}"));
                     }
                 }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        return Err("Update outcome unknown. Build 2 and identity not confirmed. Inspect File Test before retrying");
+        return Err("Update outcome unknown. Build and identity not confirmed. Inspect the installed build before retrying");
     }
     step.set("verify installed bundle");
     for _ in 0..4 {
         let mut check=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Install returned success. Verification service unavailable")?;
         let ids=vec![j.bid.to_owned()];
         let installed=check.get_apps(None,Some(ids)).await.map_err(|_| "Install returned success. Verification lookup failed")?;
-        if installed.contains_key(j.bid) {return Ok("INSTALL VERIFIED / iPadOS confirmed the new bundle ID".into())}
+        if installed.contains_key(j.bid) {return Ok(format!("INSTALL VERIFIED / iPadOS confirmed the new bundle ID / {cleanup}"))}
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     Err("Install returned success but a new lookup did not confirm the app")
 }
 
 // Inputs are borrowed solely for the duration of this synchronous call on a private worker.
-// Report only fixed status messages. The pairing and the device's app records never leave iOS.
+// Only bounded numeric builds and fixed diagnostics may leave iOS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn henge_pilot_run(bytes:*const u8, len:usize, port:u16,
     host:*const c_char, op:*const c_char, size:u64, path:*const c_char, bid:*const c_char, hash:*const c_char, nonce:*const c_char,
-    out:*mut c_char, cap:usize) -> i32 {
+    previous:*const c_char, candidate:*const c_char, out:*mut c_char, cap:usize) -> i32 {
     if bytes.is_null() || out.is_null() || cap<2 || len==0 || len>65536 ||
-        [host,op,path,bid,hash,nonce].iter().any(|v| v.is_null()) {return -1}
+        [host,op,path,bid,hash,nonce,previous,candidate].iter().any(|v| v.is_null()) {return -1}
     let result=std::panic::catch_unwind(|| -> Check<String> {
         let decode=|p|unsafe{CStr::from_ptr(p)}.to_str().map_err(|_| "Invalid UTF-8 in request");
-        let job=Job{op:decode(op)?,size,data:unsafe{std::slice::from_raw_parts(bytes,len)},port,own:decode(host)?,
+        let job=Job{previous:decode(previous)?,candidate:decode(candidate)?,op:decode(op)?,size,data:unsafe{std::slice::from_raw_parts(bytes,len)},port,own:decode(host)?,
                     path:decode(path)?,bid:decode(bid)?,hash:decode(hash)?,nonce:decode(nonce)?};
-        let deadline=if job.path.is_empty() || job.op=="prepare-file-test-v1" {40}else{160};
-        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Cannot start Pilot 3 runtime")?;
+        let deadline=if job.path.is_empty() || job.op.starts_with("prepare-") {40}else{160};
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Cannot start Pilot 4 runtime")?;
         let step=Cell::new("preflight");
         let local=tokio::task::LocalSet::new();
         // The combined pairing, RSD and AFC future is large. Pin it on the heap
@@ -324,7 +373,7 @@ mod tests {
                 let rc=unsafe { henge_pilot_run(record.as_ptr(),record.len(),0,
                     c"com.henge.app".as_ptr(),c"probe".as_ptr(),0,path.as_ptr(),c"com.example.sample".as_ptr(),
                     c"".as_ptr(),c"0123456789abcdef0123456789abcdef".as_ptr(),
-                    reply.as_mut_ptr(),reply.len()) };
+                    c"".as_ptr(),c"".as_ptr(),reply.as_mut_ptr(),reply.len()) };
                 assert_eq!(rc,1);
                 assert_eq!(unsafe { CStr::from_ptr(reply.as_ptr()) },c"Invalid handoff parameters");
             }
@@ -334,18 +383,57 @@ mod tests {
 
     #[test] fn operation_scope() {
         let host="com.henge.app.resigned";
-        let check=|bid| validate_request("inspect-file-test-v1",bid,host,0,"","");
-        assert!(check(file_test::ID).is_ok());
+        let check=|bid| validate_request("inspect-file-test-v1",bid,host,0,"","","","");
+        assert!(check(update::ID).is_ok());
         assert!(check("com.example.other").is_err());
-        assert!(validate_request("inspect-file-test-v1",file_test::ID,host,1,"ipa","").is_err());
+        assert!(validate_request("inspect-file-test-v1",update::ID,host,1,"ipa","","","").is_err());
         for op in ["upgrade-file-test-v1","prepare-file-test-v1"] {
             for target in [host,"com.henge.app.RESIGNED.JITHelper","com.apple.app","com.example.other"] {
-                assert!(validate_request(op,target,host,1,"ipa",&"a".repeat(64)).is_err());
+                assert!(validate_request(op,target,host,1,"ipa",&"a".repeat(64),"","").is_err());
             }
-            assert!(validate_request(op,file_test::ID,host,1,"ipa",&"a".repeat(64)).is_ok());
+            assert!(validate_request(op,update::ID,host,1,"ipa",&"a".repeat(64),"","").is_ok());
         }
         for target in [host,"com.henge.app.RESIGNED.JITHelper","com.Henge.app","com.henge.app.JITHelper"] {
-            assert!(validate_request("install",target,host,1,"ipa",&"a".repeat(64)).is_err());
+            assert!(validate_request("install",target,host,1,"ipa",&"a".repeat(64),"","").is_err());
+        }
+    }
+
+    #[test] fn general_update_scope() {
+        let host = "org.example.Resigned";
+        let bid = "org.example.App";
+        let hash = "a".repeat(64);
+        assert!(validate_request("inspect-app-v2",bid,host,0,"","","","").is_ok());
+        assert!(validate_request("inspect-app-v2",bid,host,1,"ipa",&hash,"","").is_err());
+        assert!(validate_request("install",bid,host,1,"ipa",&hash,"1","2").is_err());
+        for op in ["prepare-update-v2", "upgrade-update-v2"] {
+            let check = |id,old,new| validate_request(op,id,host,1,"ipa",&hash,old,new);
+            assert!(check(bid,"1.9","1.10").is_ok());
+            for id in [host, "org.example.RESIGNED.JITHelper","com.henge.app","com.Apple.Settings",
+                       "com.seesharp24.HengeProbe241",update::ID,"com.seesharp24.hengefiletest241"] {
+                assert!(check(id,"1","2").is_err());
+            }
+            for new in ["","0","1.8","1.9.0","1.10.0.1","2a","02","3.","+3","1234567890"] {
+                assert!(check(bid,"1.9",new).is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ad hoc Share Test v2 and deliberately damaged synthetic variants"]
+    fn offline_share_archives() {
+        let root=std::path::PathBuf::from(std::env::var_os("HENGE_TEST_SHARE_DIR").unwrap());
+        let bid="com.seesharp24.HengeShareTest241";
+        for case in ["synthetic-share","bad-build","bad-profile","bad-added","bad-claims"] {
+            let path=root.join(format!("{case}.ipa"));
+            let expected=format!("{:x}",Sha256::digest(std::fs::read(&path).unwrap()));
+            let mut file=package(path.to_str().unwrap(),bid,"com.henge.app",&expected).unwrap();
+            if case == "synthetic-share" {
+                update::candidate(&mut file,bid,"2").unwrap();
+                assert_eq!(file.stream_position().unwrap(),0);
+                assert!(update::candidate(&mut file,bid,"3").is_err());
+            } else {
+                assert!(update::candidate(&mut file,bid,"2").is_err(),"{case}");
+            }
         }
     }
 
@@ -356,10 +444,10 @@ mod tests {
     fn offline_v2_archive() {
         let path=std::env::var("HENGE_TEST_FILE_TEST_V2").expect("Provide a synthetic signed fixture");
         let expected=format!("{:x}",Sha256::digest(std::fs::read(&path).unwrap()));
-        let mut file=package(&path,file_test::ID,"com.henge.app",&expected).unwrap();
-        assert!(file_test::candidate(&mut file).is_ok());
+        let mut file=package(&path,update::ID,"com.henge.app",&expected).unwrap();
+        assert!(update::file_test(&mut file).is_ok());
         assert_eq!(file.stream_position().unwrap(),0);
-        assert!(package(&path,file_test::ID,"com.henge.app",&"0".repeat(64)).is_err());
+        assert!(package(&path,update::ID,"com.henge.app",&"0".repeat(64)).is_err());
     }
 
     #[test] fn gate() {

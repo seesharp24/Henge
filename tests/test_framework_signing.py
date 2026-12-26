@@ -122,10 +122,16 @@ class Framework(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "newer"):
             self.load()
 
-    def test_update_excluded(self):
+    def test_update_needs_installed_build(self):
         self.args.update = True
-        with self.assertRaisesRegex(ValueError, "File Test"):
+        self.args.from_build = None
+        with self.assertRaisesRegex(ValueError, "from-build"):
             self.load()
+        self.args.from_build = "1"
+        info = plistlib.loads(self.files["Info.plist"])
+        info["CFBundleVersion"] = "2"
+        self.files["Info.plist"] = plistlib.dumps(info)
+        self.assertTrue(self.load().is_dir())
 
     def test_signing_order_and_profile_scope(self):
         app = self.load()
