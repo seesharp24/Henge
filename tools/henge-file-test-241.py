@@ -4,7 +4,8 @@
 Run in the Henge Mac guest with python3 -I henge-file-test-241.py.
 This builds a new standalone app from the Swift source below using the existing
 Xcode installation. No provisioning, key access, signing or installation here.
-The output is ~/HengeFileTest241.ipa. Existing files are never overwritten.
+Default output is ~/HengeFileTest241.ipa. Pass --v2 for build 2 at
+~/HengeFileTest241-v2.ipa. Existing files are never overwritten.
 """
 import hashlib
 import os
@@ -19,6 +20,7 @@ import zipfile
 HOME = Path.home()
 APP_ID = "com.seesharp24.HengeFileTest241"
 IPA = HOME / "HengeFileTest241.ipa"
+IPA_V2 = HOME / "HengeFileTest241-v2.ipa"
 SIZE = 2 * 1024 * 1024 + 37
 ASSET = "Transfer sample.bin"
 
@@ -56,7 +58,7 @@ private struct TransferView: View {
 
     var body: some View {
         let result = Self.result
-        let accent = result.ok ? Color(red: 0.36, green: 0.90, blue: 0.76) : Color.orange
+        let accent = result.ok ? Color(red: 0.36, green: __GREEN__, blue: __BLUE__) : Color.orange
         ZStack {
             Color(red: 0.035, green: 0.09, blue: 0.14).ignoresSafeArea()
             ViewThatFits(in: .vertical) {
@@ -69,7 +71,7 @@ private struct TransferView: View {
 
     private func content(_ result: FileCheck, accent: Color) -> some View {
         VStack(spacing: 22) {
-            Text("HENGE  /  FILE TEST").font(.caption.bold()).tracking(2).foregroundStyle(accent)
+            Text("HENGE  /  FILE TEST__MARKER__").font(.caption.bold()).tracking(2).foregroundStyle(accent)
             Image(systemName: result.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 78)).foregroundStyle(accent)
             Text(result.ok ? "File verified" : "File check failed")
@@ -146,7 +148,7 @@ PROJECT = r'''// !$*UTF8*$!
     GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
     INFOPLIST_KEY_UILaunchScreen_Generation = YES; TARGETED_DEVICE_FAMILY = "1,2";
     PRODUCT_NAME = FileTest; INFOPLIST_KEY_CFBundleDisplayName = "Henge File Test"; PRODUCT_BUNDLE_IDENTIFIER = com.seesharp24.HengeFileTest241;
-    CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0; SUPPORTED_PLATFORMS = iphoneos;
+    CURRENT_PROJECT_VERSION = __BUILD__; MARKETING_VERSION = __VERSION__; SUPPORTED_PLATFORMS = iphoneos;
    };
   };
   A0000000000000000000000D = { isa = PBXBuildFile; fileRef = A00000000000000000000007; };
@@ -171,12 +173,15 @@ def developer_dir():
     raise ValueError("Full Xcode with the iPhoneOS SDK is required.")
 
 
-def build(root, fingerprint):
+def build(root, fingerprint, v2):
     project = root / "FileTest.xcodeproj"
     project.mkdir()
-    (project / "project.pbxproj").write_text(PROJECT, encoding="utf-8")
+    settings = PROJECT.replace("__BUILD__", "2" if v2 else "1").replace("__VERSION__", "1.1" if v2 else "1.0")
+    (project / "project.pbxproj").write_text(settings, encoding="utf-8")
+    source = (SWIFT.replace("__MARKER__", "  /  V2 • BUILD 2" if v2 else "")
+              .replace("__GREEN__", "0.67" if v2 else "0.90").replace("__BLUE__", "1.0" if v2 else "0.76"))
     (root / "FileTest.swift").write_text(
-        SWIFT.replace("__SIZE__", str(SIZE)).replace("__HASH__", fingerprint), encoding="utf-8")
+        source.replace("__SIZE__", str(SIZE)).replace("__HASH__", fingerprint), encoding="utf-8")
     env = dict(os.environ)
     for name in ("SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
                  "XCODE_XCCONFIG_FILE", "CODE_SIGN_IDENTITY", "EXPANDED_CODE_SIGN_IDENTITY"):
@@ -200,10 +205,12 @@ def build(root, fingerprint):
     return app
 
 
-def package(app, payload, fingerprint, temp):
+def package(app, payload, fingerprint, temp, v2):
     info = plistlib.loads((app / "Info.plist").read_bytes())
     require(info.get("CFBundleIdentifier") == APP_ID and info.get("CFBundleExecutable") == "FileTest"
             and info.get("CFBundlePackageType") == "APPL", "Unexpected application metadata.")
+    require(info.get("CFBundleVersion") == ("2" if v2 else "1") and
+            info.get("CFBundleShortVersionString") == ("1.1" if v2 else "1.0"), "Unexpected File Test version.")
     require(not (app / "_CodeSignature").exists() and not (app / "embedded.mobileprovision").exists(),
             "Expected an unsigned app without a profile.")
     with (app / ASSET).open("xb") as f:
@@ -226,20 +233,22 @@ def main():
     if sys.argv[1:] in (["--help"], ["-h"]):
         print(__doc__)
         return
-    require(not sys.argv[1:], "Run without arguments.")
+    require(sys.argv[1:] in ([], ["--v2"]), "Run without arguments or with --v2.")
+    v2 = bool(sys.argv[1:])
+    output = IPA_V2 if v2 else IPA
     require(sys.platform == "darwin", "Run in your Henge macOS guest.")
-    require(not IPA.exists() and not IPA.is_symlink(),
-            "Output already exists. Reuse ~/HengeFileTest241.ipa or move it aside for a new build.")
+    require(not output.exists() and not output.is_symlink(),
+            f"Output already exists. Preserving {output}.")
     payload = os.urandom(SIZE)
     fingerprint = hashlib.sha256(payload).hexdigest()
     with tempfile.TemporaryDirectory(dir=HOME, prefix="henge-file-build-") as folder:
         root = Path(folder)
         print("BUILD / standalone SwiftUI app for arm64 iPhoneOS", flush=True)
-        app = build(root, fingerprint)
-        temp = root / IPA.name
-        package(app, payload, fingerprint, temp)
-        os.link(temp, IPA)  # atomic publication, same volume, refuses an existing file
-    print("UNSIGNED IPA OK /", IPA, "/", IPA.stat().st_size, "bytes")
+        app = build(root, fingerprint, v2)
+        temp = root / output.name
+        package(app, payload, fingerprint, temp, v2)
+        os.link(temp, output)  # atomic publication, same volume, refuses an existing file
+    print("UNSIGNED IPA OK /", output, "/", output.stat().st_size, "bytes")
     print("BUNDLE /", APP_ID)
     print("FILE SHA-256 /", fingerprint[:12], "/ compare with the launched app")
     print("This is the inner file's digest. Henge will separately show the signed IPA's digest.")
