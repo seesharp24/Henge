@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#if WORD_LAB
+import WordCard
+#else
 import HengeTextKit
+#endif
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -63,7 +67,9 @@ private struct SharePanel: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                #if SHARE_V2
+                #if WORD_LAB
+                Text("Word Lens").font(.title2.bold())
+                #elseif SHARE_V2
                 Text("Henge Text · V2").font(.title2.bold())
                 #else
                 Text("Henge Text").font(.title2.bold())

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build an unsigned arm64 app with a Swift framework. Use --share [--v2] for the Share fixture."""
+"""Build an unsigned arm64 fixture. Use --share [--v2] or --word-lab for a Share extension."""
 import hashlib
 import os
 from pathlib import Path
@@ -24,12 +24,18 @@ def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__)
         return
-    require(sys.argv[1:] in ([], ["--share"], ["--share", "--v2"]), "Use no arguments or --share [--v2].")
+    require(sys.argv[1:] in ([], ["--share"], ["--share", "--v2"], ["--word-lab"]),
+            "Use no arguments, --share [--v2], or --word-lab.")
     share = bool(sys.argv[1:])
     v2 = "--v2" in sys.argv
-    source = Path(__file__).resolve().with_name("share-test-241" if share else "framework-test-241")
-    name = "ShareTest" if share else "FrameworkTest"
-    library = "HengeTextKit" if share else "HengeSignal"
+    lab = "--word-lab" in sys.argv
+    if lab:
+        directory, name, library = "word-lab-241", "WordLab", "WordCard"
+    elif share:
+        directory, name, library = "share-test-241", "ShareTest", "HengeTextKit"
+    else:
+        directory, name, library = "framework-test-241", "FrameworkTest", "HengeSignal"
+    source = Path(__file__).resolve().with_name(directory)
     bid = "com.seesharp24.Henge" + name + "241"
     output = Path.home() / (f"Henge{name}241" + ("-v2" if v2 else "") + ".ipa")
     require(not output.exists() and not output.is_symlink(), f"Preserving existing {output}.")
@@ -42,6 +48,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="henge-framework-", dir=output.parent) as tmp:
         root = Path(tmp)
         project = shutil.copytree(source, root / "project")
+        if lab:
+            shutil.copytree(source.parent / "share-test-241/Share", project / "Share")
         if not share:
             data = (secrets.token_hex(32) + "\n").encode()
             digest = hashlib.sha256(data).hexdigest()
@@ -57,12 +65,18 @@ def main():
                         "CODE_SIGN_IDENTITY=", "DEVELOPMENT_TEAM=", *settings, "build"], cwd=project, env=env, check=True)
         app = root / "dd/Build/Products/Release-iphoneos" / (name + ".app")
         fw = app / "Frameworks" / (library + ".framework")
-        extension = app / "PlugIns/HengeShare.appex"
+        plugin = "WordLens" if lab else "HengeShare"
+        extension = app / "PlugIns" / (plugin + ".appex")
         targets = [(app, "APPL", name, bid), (fw, "FMWK", library, "com.seesharp24." + library + "241")]
-        links = [("-L", app / name), ("-D", fw / library)]
+        links = [("-L", app / name, library), ("-D", fw / library, library)]
         if share:
-            targets.append((extension, "XPC!", "HengeShare", bid + ".Share"))
-            links.append(("-L", extension / "HengeShare"))
+            child_id = bid + (".Analyze" if lab else ".Share")
+            targets.append((extension, "XPC!", plugin, child_id))
+            links.append(("-L", extension / plugin, library))
+            if lab:
+                logic = app / "Frameworks/WordMeasure.framework"
+                targets.append((logic, "FMWK", "WordMeasure", "com.seesharp24.WordMeasure241"))
+                links.extend([("-L", fw / library, "WordMeasure"), ("-D", logic / "WordMeasure", "WordMeasure")])
         else:
             require((fw / "Beacon.txt").read_bytes() == data, "Resource mismatch.")
         for bundle, kind, exe, identifier in targets:
@@ -74,8 +88,8 @@ def main():
             require(meta["CFBundleIdentifier"] == identifier and meta["CFBundleExecutable"] == exe
                     and meta["CFBundlePackageType"] == kind and (bundle / exe).is_file(),
                     f"Unexpected metadata in {bundle.name}.")
-        load = f"@rpath/{library}.framework/{library}".encode()
-        for flag, binary in links:
+        for flag, binary, dependency in links:
+            load = f"@rpath/{dependency}.framework/{dependency}".encode()
             lines = subprocess.check_output(["/usr/bin/xcrun", "otool", flag, binary], env=env).splitlines()[1:]
             require(any(line.split()[0] == load for line in lines if line.strip()), "Dynamic link missing.")
         archive = root / output.name
@@ -92,7 +106,9 @@ def main():
             require(z.testzip() is None, "Corrupt archive.")
         os.link(archive, output)
     print("UNSIGNED IPA OK /", output, "/", bid)
-    if share:
+    if lab:
+        print("Word Lens /", child_id, "/ both executables use WordCard, which loads WordMeasure")
+    elif share:
         print("Henge Text /", bid + ".Share", "/ HengeTextKit shared by both executables")
     else:
         print("HengeSignal.framework / Beacon.txt / SHA-256", digest[:12])
