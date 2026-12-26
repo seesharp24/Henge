@@ -21,8 +21,9 @@ before creating an explicit bundle ID or iOS development profile. No certificate
 device registration, existing identifier or profile is modified or deleted.
 The iPad confirmation is separate. Cancelling it leaves any new Apple records.
 Flat dynamic frameworks need thin arm64 iOS device binaries, standard @rpath
-links and no custom entitlements. Extensions and loose dylibs are unsupported.
-Only the outer application is provisioned. --inventory works without setup.
+links and no custom entitlements. Extension support is limited to the Share Test
+fixture with its own explicit child profile. Loose dylibs remain unsupported.
+Frameworks have no profile. --inventory works without setup.
 Default installs use Pilot 2's new-app transport. Pilot 3 upgrades require both
 --update and --offline, and only accept File Test build 1 to 2. 64 MiB max.
 """
@@ -36,6 +37,11 @@ STATE = HOME / ".henge-provision-241"
 SETTINGS = STATE / "settings.json"
 SHARED = HOME / "Henge"
 PROBE = "com.seesharp24.HengeProbe241"
+SHARE_APP = "com.seesharp24.HengeShareTest241"
+SHARE_ID = SHARE_APP + ".Share"
+SHARE_PATH = "PlugIns/HengeShare.appex"
+SHARE_RUNPATH = "@executable_path/../../Frameworks"
+SHARE_LIBRARY = "@rpath/HengeTextKit.framework/HengeTextKit"
 FILE_TEST = "com.seesharp24.HengeFileTest241"
 SAMPLE = "com.seesharp24.HengeAuto241"
 HOST = "api.appstoreconnect.apple.com"
@@ -180,7 +186,7 @@ MACH_MAGICS = {bytes.fromhex(m) for m in
                ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 
 
-def device_binary(path, framework):
+def device_binary(path, framework, extension=False):
     """Read the thin arm64 Mach-O header and load commands without loading code."""
     with path.open("rb") as f:
         header = f.read(32)
@@ -215,6 +221,9 @@ def device_binary(path, framework):
             raw = block[start:].split(b"\0", 1)[0]
             need(raw and all(32 <= c <= 126 for c in raw), "Invalid library path.")
             value = raw.decode("ascii")
+            if extension and rpath and value == SHARE_RUNPATH:
+                rpaths.append(value)
+                continue
             need(".." not in value.split("/"), "Parent traversal in library path.")
             if rpath:
                 need(value in ("/usr/lib/swift", "@executable_path/Frameworks"), "Unsupported runpath.")
@@ -241,23 +250,51 @@ def check_claims(binary, expected):
 
 def framework_layout(z, folder):
     bundles = set()
+    share = False
     for entry in z.infolist():
         if not entry.filename.startswith(folder + "/"):
             continue
         parts = entry.filename[len(folder)+1:].rstrip("/").split("/")
-        if any(part.lower().endswith((".appex", ".xpc", ".dylib")) for part in parts):
-            raise ValueError("Extensions, XPC services and loose dynamic libraries are unsupported.")
+        if parts[0].lower() == "plugins" and len(parts) > 1:
+            need("/".join(parts[:2]) == SHARE_PATH, "Extensions other than HengeShare are unsupported.")
+            share = True
+        if any(part.lower().endswith((".xpc", ".dylib")) for part in parts):
+            raise ValueError("XPC services and loose dynamic libraries are unsupported.")
+        for i, part in enumerate(parts):
+            if part.lower().endswith(".appex"):
+                need(i == 1 and "/".join(parts[:2]) == SHARE_PATH, "Extensions must match the Share fixture.")
         if parts[0].lower() == "frameworks" and len(parts) > 1:
             need(parts[0] == "Frameworks" and re.fullmatch(r"[A-Za-z0-9_+-]+\.framework", parts[1]),
                  "Only flat dynamic frameworks are supported in Frameworks.")
             bundles.add(parts[1])
-    return sorted(bundles)
+    return sorted(bundles), share
 
 
-def extract_framework_app(z, root, folder, exe, bundles):
+def validate_share(meta, parent):
+    need(parent.get("CFBundleIdentifier") == SHARE_APP and meta.get("CFBundleIdentifier") == SHARE_ID,
+         "Expected the Share fixture and its child bundle ID.")
+    for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+        v = parent.get(key)
+        need(isinstance(v, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", v)
+             and meta.get(key) == v, "Share extension version must match the app.")
+    ext = meta.get("NSExtension")
+    need(isinstance(ext, dict) and ext.get("NSExtensionPointIdentifier") == "com.apple.share-services"
+         and ext.get("NSExtensionPrincipalClass") == "HengeShare.ShareViewController"
+         and "NSExtensionMainStoryboard" not in ext, "Invalid Share extension point or principal class.")
+    attrs = ext.get("NSExtensionAttributes")
+    rule = attrs.get("NSExtensionActivationRule") if isinstance(attrs, dict) else None
+    need(isinstance(rule, dict) and rule.get("NSExtensionActivationSupportsText") is True
+         and rule.get("NSExtensionActivationSupportsWebURLWithMaxCount") == 1 and len(rule) == 2,
+         "Expected the text and web URL activation rule.")
+
+
+def extract_framework_app(z, root, folder, exe, bundles, share=False):
     """Inventory, extract and validate a flat device application before provisioning."""
     app = root / folder
     children = ["Frameworks/" + b for b in bundles]
+    if share:
+        need(bundles == ["HengeTextKit.framework"] and exe == "ShareTest", "Expected the Share app and its framework.")
+        children.append(SHARE_PATH)
     executables = {exe} | {child + "/" + Path(child).stem for child in children}
     signatures = {"_CodeSignature"} | {child + "/_CodeSignature" for child in children}
     need(re.fullmatch(r"[A-Za-z0-9_ .+-]+", exe) and exe not in (".", ".."), "Invalid main executable.")
@@ -301,38 +338,53 @@ def extract_framework_app(z, root, folder, exe, bundles):
     nodes = {}
     ids = set()
     for base in [app] + [app / child for child in children]:
-        framework = base.name if base != app else None
-        name = base.stem if framework else exe
+        extension = base == app / SHARE_PATH
+        framework = base.name if base != app and not extension else None
+        name = base.stem if base != app else exe
         info = base / "Info.plist"
         binary = base / name
         need(info.is_file() and info.stat().st_size <= 524288 and binary.is_file(),
              "Bundle missing its executable or valid Info.plist.")
         meta = plistlib.loads(info.read_bytes())
         need(isinstance(meta, dict) and meta.get("CFBundleExecutable") == name and
-             meta.get("CFBundlePackageType") == ("FMWK" if framework else "APPL") and
+             meta.get("CFBundlePackageType") == ("FMWK" if framework else "XPC!" if extension else "APPL") and
              meta.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Bundle type, executable or platform mismatch.")
         bid = meta.get("CFBundleIdentifier")
         need(isinstance(bid, str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bid)
              and len(bid) <= 180 and bid.lower() not in ids, "Invalid or duplicate bundle identifier.")
         ids.add(bid.lower())
-        minimum, loads, rpaths = device_binary(binary, framework)
+        minimum, loads, rpaths = device_binary(binary, framework, extension)
+        if base == app:
+            parent = meta
+        if share:
+            if framework:
+                need(bid == "com.seesharp24.HengeTextKit241", "Unexpected shared framework ID.")
+            else:
+                need(loads == [SHARE_LIBRARY], "Both executables must link the shared framework.")
+            if extension:
+                validate_share(meta, parent)
+                need(SHARE_RUNPATH in rpaths, "Extension cannot find the containing app's framework.")
         version = (minimum >> 16, (minimum >> 8) & 255, minimum & 255)
         declared = meta.get("MinimumOSVersion", "")
         need(isinstance(declared, str) and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}", declared)
              and tuple(map(int, declared.split("."))) in (version, version[:2] if not version[2] else ()),
              "Minimum OS metadata differs from the binary.")
-        if not framework:
+        if base == app:
             app_minimum = minimum
             need(not children or "@executable_path/Frameworks" in rpaths, "Missing app framework runpath.")
+        elif extension:
+            need(minimum == app_minimum, "Share extension minimum OS must match the app.")
         else:
             need(minimum <= app_minimum, "Framework requires a newer iOS version than the app.")
         check_claims(binary, {})
         key = "@rpath/" + framework + "/" + name if framework else "main"
+        if extension:
+            key = "share"
         nodes[key] = loads
         purpose = "DYLIB / no entitlements" if framework else "EXECUTE / application ID and team"
         print("CODE /", base.relative_to(root), "/", bid, "/ arm64 iOS", declared, "/", purpose)
         print("LINK /", key, "/ loads", ", ".join(loads) or "system only", "/ runpaths", ", ".join(rpaths) or "none")
-    todo, reached = ["main"], set()
+    todo, reached = (["main", "share"] if share else ["main"]), set()
     while todo:
         name = todo.pop()
         need(name in nodes, "Unresolved embedded library dependency.")
@@ -366,12 +418,14 @@ def extract_simple(path,root,folder,exe):
         need(not plistlib.loads(old.stdout),"App already declares entitlements. Supply a properly signed IPA to preserve its capabilities.")
     return app
 
-def verify_framework_archive(path, app, frameworks, profile, ent, root):
+def verify_framework_archive(path, app, frameworks, profile, ent, root, share=None):
     """Verify the actual repacked product, including both code and resource seals."""
     bid, folder, exe, embedded = validate_input(path)
     need(embedded and folder == app.relative_to(root).as_posix(), "Signed app layout changed.")
     code = {folder + "/" + exe}
     code.update((fw / fw.stem).relative_to(root).as_posix() for fw in frameworks)
+    if share:
+        code.add(folder + "/" + SHARE_PATH + "/HengeShare")
     check = root / "verify"
     with zipfile.ZipFile(path) as z:
         for item in z.infolist():
@@ -391,12 +445,38 @@ def verify_framework_archive(path, app, frameworks, profile, ent, root):
         need(not (bundle / "embedded.mobileprovision").exists(), "Unexpected framework profile.")
         run(["/usr/bin/codesign", "--verify", "--strict", bundle], "Verify repacked " + fw.name)
         check_claims(bundle / fw.stem, {})
+    if share:
+        child_profile, child_ent = share
+        child = outer / SHARE_PATH
+        need((child / "embedded.mobileprovision").read_bytes() == child_profile.read_bytes(),
+             "Share profile changed during packaging.")
+        validate_share(plistlib.loads((child / "Info.plist").read_bytes()),
+                       plistlib.loads((outer / "Info.plist").read_bytes()))
+        run(["/usr/bin/codesign", "--verify", "--strict", child], "Verify repacked Share extension")
+        check_claims(child / "HengeShare", child_ent)
+        print("SHARE SIGN OK /", SHARE_ID, "/ child profile, claims and signature verified")
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", outer], "Verify repacked application")
     check_claims(outer / exe, ent)
     print("NESTED SIGN OK /", bid, "/", len(frameworks), "dynamic framework(s) / repacked IPA verified")
 
 
-def sign_and_zip(app,profile,identity,ent,root):
+def sign_target(bundle, profile, identity, ent, plist):
+    shutil.copyfile(profile, bundle / "embedded.mobileprovision")
+    plist.write_bytes(plistlib.dumps(ent))
+    run(["/usr/bin/codesign", "--force", "--sign", identity, "--timestamp=none",
+         "--generate-entitlement-der", "--entitlements", plist, bundle], "Signing " + bundle.name)
+
+
+def sign_and_zip(app, profile, identity, ent, root, share=None):
+    child = app / SHARE_PATH
+    need(child.is_dir() == (share is not None), "Missing or unexpected Share signing plan.")
+    if share:
+        child_profile, child_ent = share
+        team_key = "com.apple.developer.team-identifier"
+        need(ent.get(team_key) and ent[team_key] == child_ent.get(team_key) and
+             ent.get("application-identifier", "").partition(".")[2] == SHARE_APP and
+             child_ent.get("application-identifier", "").partition(".")[2] == SHARE_ID and
+             profile.read_bytes() != child_profile.read_bytes(), "Mismatched Share signing plan.")
     frameworks = sorted((app / "Frameworks").glob("*.framework"))
     if identity != "-":
         print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
@@ -405,11 +485,11 @@ def sign_and_zip(app,profile,identity,ent,root):
             "Signing " + fw.name)
         run(["/usr/bin/codesign", "--verify", "--strict", fw], "Signature verification for " + fw.name)
         check_claims(fw / fw.stem, {})
-    shutil.copyfile(profile,app/"embedded.mobileprovision")
-    plist=root/"signing.plist"
-    plist.write_bytes(plistlib.dumps(ent))
-    run(["/usr/bin/codesign","--force","--sign",identity,"--timestamp=none","--generate-entitlement-der",
-         "--entitlements",plist,app],"Signing")
+    if share:
+        sign_target(child, child_profile, identity, child_ent, root / "share-signing.plist")
+        run(["/usr/bin/codesign", "--verify", "--strict", child], "Share signature verification")
+        check_claims(child / "HengeShare", child_ent)
+    sign_target(app, profile, identity, ent, root / "signing.plist")
     # The workspace stays private. Preserve normal device bundle modes inside the IPA.
     for entry in app.rglob("*"):
         if entry.is_file():
@@ -419,8 +499,8 @@ def sign_and_zip(app,profile,identity,ent,root):
     with zipfile.ZipFile(result,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
         for entry in sorted(app.rglob("*")):
             if entry.is_file(): z.write(entry,entry.relative_to(root))
-    if frameworks:
-        verify_framework_archive(result, app, frameworks, profile, ent, root)
+    if frameworks or share:
+        verify_framework_archive(result, app, frameworks, profile, ent, root, share)
     return result
 
 def guest_http(method,name,body=None,length=None):
@@ -640,8 +720,8 @@ def patterns(bid):
     return [bid] + [".".join(parts[:n] + ["*"]) for n in range(len(parts)-1, -1, -1)]
 
 
-def cached(cfg, bid):
-    for pattern in patterns(bid):
+def cached(cfg, bid, *, explicit=False):
+    for pattern in ([bid] if explicit else patterns(bid)):
         path = cache_id(pattern, cfg)
         if path.is_file():
             blob = read_profile(path)
@@ -898,9 +978,9 @@ class Apple:
         blob = unbase64(attr["profileContent"])
         return blob, decode_profile(blob)
 
-    def lookup(self, bid):
+    def lookup(self, bid, *, explicit=False):
         ids = self.bundle_ids(bid)
-        for label in patterns(bid):
+        for label in ([bid] if explicit else patterns(bid)):
             if label not in ids:
                 continue
             best = None
@@ -910,6 +990,8 @@ class Apple:
                 if a["profileType"] != DEV or a["profileState"] != "ACTIVE":
                     continue
                 blob, p = self.download(row)
+                if explicit and p["pattern"] != bid:
+                    continue
                 if matches_profile(p, self.cfg, bid) and (not best or p["expiry"] > best[1]["expiry"]):
                     best = blob, p
             if best:
@@ -1007,6 +1089,47 @@ def resolve(cfg, bid, args):
     return pair
 
 
+def resolve_share(cfg, args):
+    """Plan both explicit targets first. Reconcile each independently on retry."""
+    ids = (SHARE_APP, SHARE_ID)
+    profiles, missing = {}, {}
+    if not args.refresh:
+        for bid in ids:
+            pair = cached(cfg, bid, explicit=True)
+            if pair:
+                profiles[bid] = pair
+                show_profile("local cache / " + bid, pair[1])
+    pending = [bid for bid in ids if bid not in profiles]
+    if pending:
+        need(not args.offline, "Missing explicit cached profile for " + ", ".join(pending) +
+             ". Offline mode made no Apple requests.")
+        api = Apple(cfg)
+        cert = api.certificate()
+        _, device = api.device({cfg["device"]})
+        for bid in pending:
+            existing, pair = api.lookup(bid, explicit=True)
+            if pair:
+                profiles[bid] = pair
+                show_profile("Apple / " + bid, pair[1])
+            else:
+                missing[bid] = existing
+        for bid, existing in missing.items():
+            print("PLAN /", bid, "/ needs", "a profile" if existing else "an App ID and profile", flush=True)
+        if not args.check:
+            for bid in pending:
+                if bid in missing:
+                    profiles[bid] = api.provision(bid, missing[bid], cert, device)
+                    show_profile("new Apple profile / " + bid, profiles[bid][1])
+                blob, p = profiles[bid]
+                need(p["pattern"] == bid and matches_profile(p, cfg, bid), "Unexpected Share profile.")
+                save_private(cache_id(bid, cfg), blob)
+    for bid, (_, p) in profiles.items():
+        need(p["pattern"] == bid and matches_profile(p, cfg, bid), "Expected an explicit profile per Share target.")
+    if not args.check:
+        need(set(profiles) == set(ids), "Incomplete Share provisioning.")
+    return profiles
+
+
 def target(args, root):
     if args.ipa:
         # Snapshot the input once before any API operation. Keep it outside Payload.
@@ -1026,11 +1149,12 @@ def target(args, root):
         if args.update:
             check_v2(local)
         with zipfile.ZipFile(local) as z:
-            bundles = framework_layout(z, folder)
-            if bundles or args.inventory:
+            bundles, share = framework_layout(z, folder)
+            need(share == (bid == SHARE_APP), "Expected the Share fixture and its child bundle ID.")
+            if bundles or share or args.inventory:
                 need(not args.update and not (bundles and bid.casefold() == FILE_TEST.casefold()),
                      "File Test updates cannot contain embedded frameworks.")
-                app = extract_framework_app(z, root, folder, exe, bundles)
+                app = extract_framework_app(z, root, folder, exe, bundles, share)
             else:
                 app = extract_simple(local, root, folder, exe)
     else:
@@ -1056,15 +1180,25 @@ def run_auto(args):
     with tempfile.TemporaryDirectory(prefix="henge-auto-", dir=HOME) as d:
         root = Path(d)
         bid, app = target(args, root)
-        pair = resolve(cfg, bid, args)
+        if bid == SHARE_APP:
+            profiles = resolve_share(cfg, args)
+            pair = profiles.get(bid)
+        else:
+            pair = resolve(cfg, bid, args)
         if args.check:
             print("CHECK OK / no changes to Apple, no signing or installation.")
             return 0
+        share = None
+        if bid == SHARE_APP:
+            child_blob, child_p = profiles[SHARE_ID]
+            child_path = root / "extension.mobileprovision"
+            child_path.write_bytes(child_blob)
+            share = (child_path, signing_entitlements(child_p, cfg, SHARE_ID))
         blob, p = pair
         profile = root / "app.mobileprovision"
         profile.write_bytes(blob)
         ent = signing_entitlements(p, cfg, bid)
-        path = sign_and_zip(app, profile, cfg["identity"], ent, root)
+        path = sign_and_zip(app, profile, cfg["identity"], ent, root, share)
         need(validate_input(path)[0] == bid, "Bundle ID changed during signing.")
         if args.update:
             claims = run(["/usr/bin/codesign", "-d", "--entitlements", ":-", app], "Verify signed identity")
