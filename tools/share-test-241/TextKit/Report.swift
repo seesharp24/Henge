@@ -5,6 +5,9 @@ public struct Report {
     public let preview: String
     public let words: Int
     public let characters: Int
+    #if SHARE_V2
+    public let digits: Int
+    #endif
     public let truncated: Bool
 
     public init(_ input: String) {
@@ -12,6 +15,9 @@ public struct Report {
         truncated = sample.count > 4096
         let text = String(sample.prefix(4096)).trimmingCharacters(in: .whitespacesAndNewlines)
         characters = text.count
+        #if SHARE_V2
+        digits = text.filter(\.isWholeNumber).count
+        #endif
         words = text.split(whereSeparator: { $0.isWhitespace }).count
         preview = String(text.prefix(120)).uppercased() + (text.count > 120 ? "…" : "")
     }
@@ -23,12 +29,20 @@ public struct Readout: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            #if SHARE_V2
+            Label("HengeTextKit · V2", systemImage: "textformat.abc")
+                .font(.caption.bold()).foregroundStyle(.teal)
+            #else
             Label("HengeTextKit", systemImage: "textformat.abc")
                 .font(.caption.bold()).foregroundStyle(.teal)
+            #endif
             Text(verbatim: report.preview).font(.title2.bold()).lineLimit(4)
-            HStack(spacing: 32) {
+            HStack(spacing: 20) {
                 metric("Words", report.words)
                 metric("Characters", report.characters)
+                #if SHARE_V2
+                metric("Digits", report.digits)
+                #endif
             }
             if report.truncated {
                 Text("First 4,096 characters only").font(.caption)

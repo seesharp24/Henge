@@ -63,7 +63,11 @@ private struct SharePanel: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
+                #if SHARE_V2
+                Text("Henge Text · V2").font(.title2.bold())
+                #else
                 Text("Henge Text").font(.title2.bold())
+                #endif
                 Spacer()
                 Button("Done", action: done).font(.headline)
             }

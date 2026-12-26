@@ -7,16 +7,22 @@ import HengeTextKit
 }
 
 struct SampleView: View {
+    #if SHARE_V2
+    private let sample = "Henge update 2"
+    private let heading = "Share a sample · V2"
+    #else
     private let sample = "Henge 241"
+    private let heading = "Share a sample"
+    #endif
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 Label("HENGE   /   SHARE TEST", systemImage: "square.and.arrow.up")
                     .font(.caption.bold()).tracking(1.5).foregroundStyle(.teal)
-                Text("Share a sample").font(.largeTitle.bold())
+                Text(heading).font(.largeTitle.bold())
                 Readout(sample)
                 ShareLink(item: sample) {
-                    Label("Share “Henge 241”", systemImage: "square.and.arrow.up")
+                    Label("Share “\(sample)”", systemImage: "square.and.arrow.up")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent).tint(.teal).foregroundStyle(.black)

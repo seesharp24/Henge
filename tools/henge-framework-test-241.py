@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build an unsigned arm64 app with a separately linked Swift framework. Pass --share for a Share extension."""
+"""Build an unsigned arm64 app with a Swift framework. Use --share [--v2] for the Share fixture."""
 import hashlib
 import os
 from pathlib import Path
@@ -24,13 +24,14 @@ def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__)
         return
-    require(sys.argv[1:] in ([], ["--share"]), "Run without arguments or with --share.")
+    require(sys.argv[1:] in ([], ["--share"], ["--share", "--v2"]), "Use no arguments or --share [--v2].")
     share = bool(sys.argv[1:])
+    v2 = "--v2" in sys.argv
     source = Path(__file__).resolve().with_name("share-test-241" if share else "framework-test-241")
     name = "ShareTest" if share else "FrameworkTest"
     library = "HengeTextKit" if share else "HengeSignal"
     bid = "com.seesharp24.Henge" + name + "241"
-    output = Path.home() / f"Henge{name}241.ipa"
+    output = Path.home() / (f"Henge{name}241" + ("-v2" if v2 else "") + ".ipa")
     require(not output.exists() and not output.is_symlink(), f"Preserving existing {output}.")
     require(shutil.which("xcodegen"), "XcodeGen is required.")
     env = dict(os.environ)
@@ -47,11 +48,13 @@ def main():
             (project / "Signal/Beacon.txt").write_bytes(data)
             (project / "App/Expected.swift").write_text(f'let expectedDigest = "{digest}"\n')
         subprocess.run(["xcodegen", "generate"], cwd=project, env=env, check=True)
+        settings = ["CURRENT_PROJECT_VERSION=2", "MARKETING_VERSION=1.1",
+                    "SWIFT_ACTIVE_COMPILATION_CONDITIONS=SHARE_V2"] if v2 else []
         subprocess.run(["/usr/bin/xcodebuild", "-quiet", "-project", name + ".xcodeproj",
                         "-scheme", name, "-configuration", "Release", "-sdk", "iphoneos",
                         "-destination", "generic/platform=iOS", "-jobs", "1", "-derivedDataPath", root / "dd",
                         "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
-                        "CODE_SIGN_IDENTITY=", "DEVELOPMENT_TEAM=", "build"], cwd=project, env=env, check=True)
+                        "CODE_SIGN_IDENTITY=", "DEVELOPMENT_TEAM=", *settings, "build"], cwd=project, env=env, check=True)
         app = root / "dd/Build/Products/Release-iphoneos" / (name + ".app")
         fw = app / "Frameworks" / (library + ".framework")
         extension = app / "PlugIns/HengeShare.appex"
@@ -64,6 +67,10 @@ def main():
             require((fw / "Beacon.txt").read_bytes() == data, "Resource mismatch.")
         for bundle, kind, exe, identifier in targets:
             meta = plistlib.loads((bundle / "Info.plist").read_bytes())
+            if share:
+                require(meta["CFBundleVersion"] == ("2" if v2 else "1") and
+                        meta["CFBundleShortVersionString"] == ("1.1" if v2 else "1.0"),
+                        f"Unexpected version in {bundle.name}.")
             require(meta["CFBundleIdentifier"] == identifier and meta["CFBundleExecutable"] == exe
                     and meta["CFBundlePackageType"] == kind and (bundle / exe).is_file(),
                     f"Unexpected metadata in {bundle.name}.")
