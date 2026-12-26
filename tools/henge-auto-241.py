@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Henge 241 automatic development provisioning for the Pilot 2 guest.
+
+  python3 -I henge-auto-241.py --connect    # verify Apple access, save local settings
+  python3 -I henge-auto-241.py --check      # read-only plan for a new test app
+  python3 -I henge-auto-241.py --sample     # compile, provision, sign and ask Henge to install
+  python3 -I henge-auto-241.py MyApp.ipa    # your own unsigned, standalone iOS app
+  python3 -I henge-auto-241.py --check MyApp.ipa
+
+Setup uses HengeProbe.mobileprovision to identify the development team, Keychain
+identity and registered iPad. Keep AuthKey_*.p8 in a private guest location,
+outside Shared. The script remembers its path, never copies the key and only
+sends signed API tokens to api.appstoreconnect.apple.com over HTTPS.
+--connect uses GET only and restricts the selected key file to its owner.
+The full install command first checks local profiles, then Apple. It prompts
+before creating an explicit bundle ID or iOS development profile. No certificate,
+device registration, existing identifier or profile is modified or deleted.
+The iPad confirmation is separate. Cancelling it leaves any new Apple records.
+This client uses Pilot 2's original install transport. New apps only, 64 MiB max.
+"""
+import argparse, base64, binascii, datetime, fcntl, getpass, hashlib, http.client
+import json, os, plistlib, re, secrets, shutil, ssl, stat, subprocess as sp, sys
+import tempfile, time, urllib.parse, zipfile
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".henge-provision-241"
+SETTINGS = STATE / "settings.json"
+SHARED = HOME / "Henge"
+PROBE = "com.seesharp24.HengeProbe241"
+SAMPLE = "com.seesharp24.HengeAuto241"
+HOST = "api.appstoreconnect.apple.com"
+DEV = "IOS_APP_DEVELOPMENT"
+SECURITY = "/usr/bin/security"
+OPENSSL = "/usr/bin/openssl"
+UTC = datetime.timezone.utc
+MAX_PROFILE = 4 * 1024 * 1024
+
+
+MAX_IPA = 64 * 1024 * 1024
+BLOCK = 128 * 1024
+REQUEST = "HengeInstall.request"
+def need(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def run(args,what,env=None):
+    p=sp.run([str(x) for x in args],stdout=sp.PIPE,stderr=sp.PIPE,env=env)
+    if p.returncode:
+        # Never relay Keychain, certificate, signing or provisioning output.
+        if what=="Demo compile":
+            print(p.stderr.decode(errors="replace")[-1000:],file=sys.stderr)
+        raise ValueError(what+" failed (exit "+str(p.returncode)+").")
+    return p.stdout
+
+def identities():
+    out=run(["/usr/bin/security","find-identity","-v","-p","codesigning"],"Reading signing identities").decode(errors="replace")
+    return set(m.upper() for m in re.findall(r'\d+\)\s+([0-9a-fA-F]{40})\s+"(?:Apple Development|iPhone Developer):',out))
+
+
+def xcode_env():
+    env=dict(os.environ)
+    for key in ("SDKROOT","MACOSX_DEPLOYMENT_TARGET","IPHONEOS_DEPLOYMENT_TARGET"):
+        env.pop(key,None)
+    for root in [Path("/Applications"),Path.home()/"Applications"]:
+        for app in [root/"Xcode.app"]+sorted(root.glob("Xcode*.app"),reverse=True):
+            dev=app/"Contents/Developer"
+            if (dev/"Platforms/iPhoneOS.platform").is_dir():
+                env["DEVELOPER_DIR"]=str(dev)
+                return env
+    return env
+
+DEMO=r'''
+#import <UIKit/UIKit.h>
+@interface Scene : UIResponder <UIWindowSceneDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation Scene
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    UIViewController *vc = [UIViewController new];
+    vc.view.backgroundColor = [UIColor colorWithRed:0.035 green:0.092 blue:0.14 alpha:1];
+    UIImageView *check = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.seal.fill"
+        withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:72 weight:UIImageSymbolWeightMedium]]];
+    check.contentMode = UIViewContentModeCenter;
+    check.tintColor = [UIColor colorWithRed:0.46 green:0.74 blue:1.0 alpha:1];
+    UILabel *title = [UILabel new];
+    title.font = [UIFont systemFontOfSize:30 weight:UIFontWeightBold];
+    title.textColor = UIColor.whiteColor;
+    title.text = @"Henge Auto";
+    UILabel *detail = [UILabel new];
+    detail.text = @"Automatic provisioning worked on this iPad.";
+    detail.font = [UIFont systemFontOfSize:16];
+    detail.textColor = [UIColor colorWithWhite:0.88 alpha:1];
+    detail.numberOfLines = 0;
+    detail.textAlignment = NSTextAlignmentCenter;
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[check,title,detail]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerXAnchor constraintEqualToAnchor:vc.view.centerXAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:vc.view.centerYAnchor],
+        [stack.widthAnchor constraintLessThanOrEqualToAnchor:vc.view.widthAnchor constant:-48]
+    ]];
+    self.window.rootViewController = vc;
+    [self.window makeKeyAndVisible];
+}
+@end
+@interface App : UIResponder <UIApplicationDelegate>
+@end
+@implementation App
+@end
+int main(int argc, char **argv) {
+    @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass([App class])); }
+}
+'''
+
+def make_sample(root):
+    app=root/"Payload/HengeAuto.app"
+    app.mkdir(parents=True)
+    (root/"main.m").write_text(DEMO)
+    info={"CFBundleName":"HengeAuto","CFBundleDisplayName":"Henge Auto","CFBundleIdentifier":SAMPLE,
+          "CFBundleShortVersionString":"1.0","CFBundleVersion":"1","CFBundleExecutable":"HengeAuto",
+          "CFBundlePackageType":"APPL","CFBundleInfoDictionaryVersion":"6.0",
+          "CFBundleSupportedPlatforms":["iPhoneOS"],"UIDeviceFamily":[1,2],
+          "LSRequiresIPhoneOS":True,"MinimumOSVersion":"17.0","UILaunchScreen":{},
+          "UIApplicationSceneManifest":{"UIApplicationSupportsMultipleScenes":False,
+            "UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[
+                {"UISceneConfigurationName":"Default","UISceneDelegateClassName":"Scene"}]}}}
+    (app/"Info.plist").write_bytes(plistlib.dumps(info))
+    env=xcode_env()
+    sdk=run(["/usr/bin/xcrun","--sdk","iphoneos","--show-sdk-path"],"iPhoneOS SDK",env).decode().strip()
+    run(["/usr/bin/xcrun","--sdk","iphoneos","clang","-target","arm64-apple-ios17.0","-isysroot",sdk,
+         "-fobjc-arc","-Oz","-framework","Foundation","-framework","UIKit",root/"main.m","-o",app/"HengeAuto"],
+         "Demo compile",env)
+    return app
+
+def validate_input(path):
+    need(path.is_file() and path.suffix.lower()==".ipa" and 0<path.stat().st_size<=MAX_IPA,"Expected an IPA up to 64 MiB.")
+    with zipfile.ZipFile(path) as z:
+        items=z.infolist()
+        need(0<len(items)<=4096 and sum(i.file_size for i in items)<=256*1024*1024,"Archive exceeds the pilot limits.")
+        seen=set()
+        for i in items:
+            fn=i.filename.removesuffix("/")
+            need(i.filename == i.orig_filename and all(ord(ch)>=32 for ch in fn), "Invalid ZIP path.")
+            need("\\" not in fn and all(s not in ("",".","..") for s in fn.split("/")) and
+                 not stat.S_ISLNK(i.external_attr>>16) and fn.casefold() not in seen and not (i.flag_bits&1),
+                 "Unsafe, encrypted or duplicate ZIP member.")
+            seen.add(fn.casefold())
+        infos=[i for i in items if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist",i.filename)]
+        need(len(infos)==1 and infos[0].file_size<=524288,"Expected one iOS application.")
+        folder=infos[0].filename.rsplit("/",1)[0]
+        need(all(not i.filename.startswith('Payload/') or i.filename=='Payload/' or i.filename.startswith(folder+'/') for i in items),
+             "Multiple top-level payloads are unsupported.")
+        meta=plistlib.loads(z.read(infos[0]))
+        need(isinstance(meta,dict), "Invalid Info.plist.")
+        appid=meta.get("CFBundleIdentifier","")
+        need(isinstance(appid,str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+",appid) and len(appid)<=180 and
+             meta.get("CFBundlePackageType")=="APPL","Invalid iOS app metadata.")
+        return appid,folder,meta.get("CFBundleExecutable",""),folder+"/embedded.mobileprovision" in z.namelist()
+
+def extract_simple(path,root,folder,exe):
+    need(re.fullmatch(r"[A-Za-z0-9_ .+-]+",exe) and exe not in (".",".."),"Invalid executable name.")
+    with zipfile.ZipFile(path) as z:
+        for item in z.infolist():
+            name=item.filename
+            if not name.startswith(folder+"/") or item.is_dir(): continue
+            inner=name[len(folder)+1:]
+            need(not any(x.lower().endswith((".appex",".framework",".dylib",".app",".xpc")) for x in inner.split("/")),
+                 "Pilot signing supports standalone apps only. Supply a correctly signed archive with nested code.")
+            if inner.startswith("_CodeSignature/") or inner=="embedded.mobileprovision": continue
+            dest=root/name
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            with z.open(item) as inp, dest.open("xb") as out: shutil.copyfileobj(inp,out,BLOCK)
+            dest.chmod(0o755 if inner==exe else 0o644)
+    app=root/folder
+    need((app/exe).is_file(),"Main executable missing.")
+    old=sp.run(["/usr/bin/codesign","-d","--entitlements",":-",str(app/exe)],capture_output=True,env={**os.environ,"LC_ALL":"C"})
+    need(old.returncode == 0 or b"not signed at all" in old.stderr,
+         "Unable to inspect the main executable with codesign.")
+    if old.stdout:
+        need(not plistlib.loads(old.stdout),"App already declares entitlements. Supply a properly signed IPA to preserve its capabilities.")
+    return app
+
+def sign_and_zip(app,profile,identity,ent,root):
+    shutil.copyfile(profile,app/"embedded.mobileprovision")
+    plist=root/"signing.plist"
+    plist.write_bytes(plistlib.dumps(ent))
+    print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
+    run(["/usr/bin/codesign","--force","--sign",identity,"--timestamp=none","--generate-entitlement-der",
+         "--entitlements",plist,app],"Signing")
+    # The workspace stays private. Preserve normal device bundle modes inside the IPA.
+    for entry in app.rglob("*"):
+        if entry.is_file():
+            entry.chmod(0o755 if entry.stat().st_mode & stat.S_IXUSR else 0o644)
+    run(["/usr/bin/codesign","--verify","--strict",app],"Signature verification")
+    result=root/"signed.ipa"
+    with zipfile.ZipFile(result,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
+        for entry in sorted(app.rglob("*")):
+            if entry.is_file(): z.write(entry,entry.relative_to(root))
+    return result
+
+def guest_http(method,name,body=None,length=None):
+    connection=http.client.HTTPConnection("10.0.2.4",80,timeout=90 if body else 8,blocksize=BLOCK)
+    try:
+        connection.request(method,"/"+name,body,headers={} if length is None else {"Content-Length":str(length)})
+        r=connection.getresponse()
+        data=r.read(2049)
+        need(len(data)<2049,"Unexpectedly large control response.")
+        return r.status,data
+    finally:
+        connection.close()
+
+def digest_file(path):
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        for part in iter(lambda:f.read(BLOCK),b""): h.update(part)
+    return h.hexdigest()
+
+def send(path=None):
+    token=secrets.token_hex(16)
+    ipa="HengeInstall-"+token+".ipa"
+    reply="HengeInstall-"+token+".reply"
+    bid,sha,n="","",0
+    if path:
+        bid,_,_,hasprofile=validate_input(path)
+        need(hasprofile,"Signed IPA missing its profile.")
+        sha=digest_file(path)
+        n=path.stat().st_size
+        print(f"New install / {bid} / {n} bytes / SHA-256 prefix {sha[:16]}",flush=True)
+    need(guest_http("HEAD",REQUEST)[0]==404,"A request is pending. Wait or remove only a stale HengeInstall.request from Shared.")
+    req=json.dumps({"id":token,"op":"install" if path else "probe","bundle":bid,"size":n,"digest":sha}).encode()
+    posted=False
+    try:
+        if path:
+            with path.open("rb") as f: need(guest_http("PUT",ipa,f,n)[0] in (200,201,204),"Failed to stage IPA.")
+        need(guest_http("PUT",REQUEST,req)[0] in (200,201,204),"Could not reach Henge Shared.")
+        posted=True
+        start=time.monotonic()
+        previous=""
+        print("Confirm in Henge. Keep the Mac in front and SideStore closed.",flush=True)
+        while time.monotonic()-start<270:
+            time.sleep(1)
+            code,raw=guest_http("GET",reply)
+            if code==404 and not previous and time.monotonic()-start<38:continue
+            need(code==200,"No response. Check that the pilot Henge build is running and its dialogs are closed.")
+            text=raw.decode("utf-8",errors="replace").strip()
+            need(text.isprintable(),"Invalid control response.")
+            if text!=previous: print(text,flush=True)
+            previous=text
+            if text.startswith("STOP "):return 1
+            if text.startswith("OK "):
+                expected="OK INSTALL VERIFIED" if path else "OK PROBE VERIFIED"
+                need(text.startswith(expected) and "VM running, JIT live" in text, "Check the app and VM before retrying.")
+                print("GUEST ALIVE / Terminal received the result after the endpoint closed.")
+                return 0
+            need(text.startswith("WAIT "),"Unexpected control reply.")
+        raise ValueError("Timeout. Check the iPad before retrying. An installation may have completed.")
+    finally:
+        try:
+            if posted and guest_http("GET",REQUEST)==(200,req): guest_http("DELETE",REQUEST)
+            if path: guest_http("DELETE",ipa)
+            if posted: guest_http("DELETE",reply)
+        except (OSError,ValueError,http.client.HTTPException):pass
+
+
+# Profile selection is pinned to the successful Probe's team, public certificate
+# and one registered iPad. No private signing key is read by Python.
+def state_folder(create=False):
+    if create:
+        STATE.mkdir(mode=0o700, exist_ok=True)
+    if STATE.is_symlink() or STATE.exists():
+        st = STATE.lstat()
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077,
+             "Use a private, owner-only ~/.henge-provision-241 directory.")
+
+
+def save_private(path, data):
+    state_folder(True)
+    need(path.parent == STATE and not path.is_symlink(), "Unsafe settings or cache path.")
+    with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as f:
+        scratch = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(scratch, path)
+        finally:
+            scratch.unlink(missing_ok=True)
+
+
+def read_profile(path):
+    need(path.suffix.lower() == ".mobileprovision" and not path.is_symlink()
+         and path.is_file() and 0 < path.stat().st_size <= MAX_PROFILE,
+         "Expected a development .mobileprovision file. Keep HengeProbe.mobileprovision in ~/Henge for setup.")
+    with path.open("rb") as f:
+        return f.read(MAX_PROFILE + 1)
+
+
+def decode_profile(blob):
+    need(0 < len(blob) <= MAX_PROFILE, "Unexpected mobileprovision size.")
+    r = sp.run([SECURITY, "cms", "-D"], input=blob, capture_output=True, timeout=25)
+    need(r.returncode == 0, "macOS could not decode a provisioning profile.")
+    try:
+        p = plistlib.loads(r.stdout)
+        ent = p["Entitlements"]
+        prefix, = p["ApplicationIdentifierPrefix"]
+        team, = p["TeamIdentifier"]
+        expiry = p["ExpirationDate"]
+        certs = p["DeveloperCertificates"]
+        allowed = ent["application-identifier"]
+        devices = p.get("ProvisionedDevices") or []
+        if not (isinstance(certs, list) and all(isinstance(c, bytes) and 0 < len(c) < 65536 for c in certs)
+                and isinstance(expiry, datetime.datetime) and isinstance(devices, list)
+                and all(isinstance(d, str) and re.fullmatch("[a-zA-Z0-9-]{16,64}", d) for d in devices)
+                and all(re.fullmatch("[A-Za-z0-9]{1,32}", a) for a in (team, prefix))
+                and isinstance(allowed, str) and allowed.startswith(prefix + ".")
+                and ent.get("com.apple.developer.team-identifier", team) == team):
+            raise ValueError()
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=UTC)
+        return dict(team=team, prefix=prefix, pattern=allowed[len(prefix)+1:],
+                    devices={d.upper() for d in devices}, expiry=expiry, certs=certs,
+                    development=("iOS" in p.get("Platform", ["iOS"]) and bool(devices)
+                                 and ent.get("get-task-allow") is True and not p.get("ProvisionsAllDevices")))
+    except (TypeError, KeyError, IndexError, ValueError, AttributeError, plistlib.InvalidFileException):
+        raise ValueError("Unexpected Apple provisioning profile fields.") from None
+
+
+def covers(pattern, bid):
+    return (pattern == bid or pattern == "*" or
+            (pattern.endswith(".*") and pattern.count("*") == 1 and bid.startswith(pattern[:-1])))
+
+
+def apple_identity(cert):
+    # 'security find-identity' and codesign use the SHA-1 display ID.
+    return hashlib.sha1(cert).hexdigest().upper()
+
+
+def seed_profile(path):
+    raw = read_profile(path)
+    p = decode_profile(raw)
+    need(p["development"] and p["expiry"] > datetime.datetime.now(UTC),
+         "Setup requires a current iOS development profile with a registered device.")
+    valid = identities()
+    matches = {c for c in p["certs"] if apple_identity(c) in valid}
+    need(matches, "No valid Apple Development identity matches the setup profile. Check your guest Keychain.")
+    need(len(matches) == 1, "More than one Keychain identity matches. Use a profile with just the intended certificate.")
+    cert = matches.pop()
+    print("LOCAL OK / one matching Apple Development identity /", len(p["devices"]), "profile device(s) /",
+          "wildcard" if "*" in p["pattern"] else "explicit app ID", flush=True)
+    return raw, p, dict(team=p["team"], identity=apple_identity(cert),
+                        certificate=hashlib.sha256(cert).hexdigest())
+
+
+def matches_profile(p, cfg, bid):
+    return (p["development"] and p["team"] == cfg["team"] and cfg["device"] in p["devices"]
+            and p["expiry"] > datetime.datetime.now(UTC) and covers(p["pattern"], bid)
+            and any(hashlib.sha256(c).hexdigest() == cfg["certificate"] and
+                    apple_identity(c) == cfg["identity"] for c in p["certs"]))
+
+
+def signing_entitlements(p, cfg, bid):
+    need(matches_profile(p, cfg, bid), "Profile, app, team, device or certificate mismatch.")
+    return {"application-identifier": p["prefix"] + "." + bid,
+            "com.apple.developer.team-identifier": p["team"]}
+
+
+def cache_id(pattern, cfg):
+    name = "\n".join((cfg["team"], cfg["device"], cfg["certificate"], pattern))
+    return STATE / (hashlib.sha256(name.encode()).hexdigest() + ".mobileprovision")
+
+
+def patterns(bid):
+    parts = bid.split(".")
+    return [bid] + [".".join(parts[:n] + ["*"]) for n in range(len(parts)-1, -1, -1)]
+
+
+def cached(cfg, bid):
+    for pattern in patterns(bid):
+        path = cache_id(pattern, cfg)
+        if path.is_file():
+            blob = read_profile(path)
+            p = decode_profile(blob)
+            if p["pattern"] == pattern and matches_profile(p, cfg, bid):
+                return blob, p
+    return None
+
+
+def show_profile(origin, p):
+    print("PROFILE OK /", origin, "/", "wildcard" if "*" in p["pattern"] else "explicit",
+          "/ team, iPad and Keychain certificate matched / expires", p["expiry"].date(), flush=True)
+
+
+# App Store Connect team API key. The name and issuer are public identifiers.
+# Only the OpenSSL subprocess doing the ES256 signature needs the private key.
+def key_path(path, setup=False):
+    if not path:
+        choices = sorted((HOME / "Downloads").glob("AuthKey_*.p8"))
+        need(len(choices) == 1, "Specify one .p8 with --key /private/path/AuthKey_ID.p8 or keep just one in the guest's Downloads.")
+        path = choices[0]
+    path = Path(path).expanduser()
+    need(not path.is_symlink() and path.is_file(), "Missing local team key. Run --connect with --key /private/path/AuthKey_ID.p8.")
+    path = path.resolve()
+    match = re.fullmatch(r"AuthKey_([A-Za-z0-9]{10})\.p8", path.name)
+    need(match, "Keep the original Apple filename AuthKey_XXXXXXXXXX.p8.")
+    need(HOME.resolve() in path.parents and SHARED.resolve() not in path.parents
+         and path.stat().st_dev == HOME.stat().st_dev and
+         all(not (d / ".git").exists() for d in path.parents if HOME.resolve() in d.parents),
+         "Place the team key in a private guest folder under your home, outside Henge Shared and Git.")
+    st = path.stat()
+    need(st.st_uid == os.getuid() and st.st_nlink == 1 and 0 < st.st_size < 16384,
+         "The team key should be a single local file owned by this account.")
+    if setup and st.st_mode & 0o077:
+        path.chmod(0o600)
+        print("LOCAL / restricted the selected .p8 to its owner.")
+    need(not path.stat().st_mode & 0o077, "Protect the key with chmod 600, then try again.")
+    return path, match[1]
+
+
+def openssl_call(args, data=b""):
+    r = sp.run([OPENSSL] + [str(a) for a in args], input=data, capture_output=True,
+               timeout=15, env={"PATH": "/usr/bin:/bin", "HOME": str(HOME), "LC_ALL": "C"})
+    need(r.returncode == 0, "Could not use the .p8. Select an unmodified App Store Connect team API key.")
+    return r.stdout
+
+
+def url64(blob):
+    return base64.urlsafe_b64encode(blob).rstrip(b"=")
+
+
+def raw_signature(der):
+    # OpenSSL returns ASN.1 DER. JOSE needs two fixed-width P-256 values.
+    msg = "Unexpected OpenSSL ES256 signature format."
+    need(8 <= len(der) <= 72 and der[:2] == bytes([0x30, len(der)-2]), msg)
+    offset = 2
+    raw = b""
+    for _ in range(2):
+        need(offset + 2 < len(der) and der[offset] == 2, msg)
+        count = der[offset+1]
+        val = der[offset+2:offset+2+count]
+        need(len(val) == count and 1 <= count <= 33 and val[0] < 0x80, msg)
+        if val[0] == 0:
+            need(count > 1 and val[1] >= 0x80, msg)
+            val = val[1:]
+        need(len(val) <= 32, msg)
+        raw += val.rjust(32, b"\x00")
+        offset += count + 2
+    need(offset == len(der), msg)
+    return raw
+
+
+def bearer(cfg):
+    path, kid = key_path(cfg["path"])
+    need(kid == cfg["kid"], "The API key ID changed. Run --connect again.")
+    public = openssl_call(["pkey", "-in", path, "-passin", "pass:", "-pubout", "-outform", "DER"])
+    # SubjectPublicKeyInfo with id-ecPublicKey, prime256v1, uncompressed point.
+    need(len(public) == 91 and public.startswith(bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")),
+         "Expected an Apple P-256 team key.")
+    now = int(time.time())
+    def encode(obj):
+        return url64(json.dumps(obj, separators=(",", ":")).encode())
+    header = encode(dict(alg="ES256", kid=kid, typ="JWT"))
+    claims = encode(dict(iss=cfg["issuer"], aud="appstoreconnect-v1", iat=now-10, exp=now+110))
+    msg = header + b"." + claims
+    der = openssl_call(["dgst", "-sha256", "-sign", path], msg)
+    return "Bearer " + (msg + b"." + url64(raw_signature(der))).decode("ascii")
+
+
+def unbase64(value):
+    need(isinstance(value, str) and 0 < len(value) < 8*1024*1024, "Missing or invalid Apple download.")
+    try:
+        return base64.b64decode("".join(value.split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("Invalid Apple download encoding.") from None
+
+
+def rid(row):
+    value = row.get("id")
+    need(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value), "Invalid Apple resource ID.")
+    return value
+
+
+def api_problem(code, blob, action, post):
+    # Don't print request bodies, raw errors, device IDs, bearer tokens or credentials.
+    tag = ""
+    try:
+        err = json.loads(blob)["errors"][0].get("code", "")
+        if re.fullmatch(r"[A-Z][A-Z0-9_.-]{1,85}", err):
+            tag = " " + err
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        pass
+    why = {400: "Apple rejected the request fields.",
+           401: "Check the Team Key, Issuer ID and guest clock.",
+           403: "Check Team Keys, role permissions and pending Apple agreements. Individual keys cannot provision.",
+           404: "Apple could not find this resource.",
+           409: "Check for a taken bundle ID, incompatible profile or a concurrent change.",
+           429: "Apple rate limit. Wait before checking again."}.get(code, "Unexpected response from Apple.")
+    if post:
+        why += " Run with --check before retrying. Apple may have saved a change."
+    return ValueError(f"Apple {action} / HTTP {code}{tag} / {why}")
+
+
+class Apple:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.permit = []
+
+    def request(self, resource, url, data=None):
+        method = "POST" if data is not None else "GET"
+        action = method + " " + resource
+        need(re.fullmatch(r"/v1/[a-zA-Z0-9_/-]+", resource) and url.partition("?")[0] == resource,
+             "Unexpected API URL.")
+        if data is not None:
+            need(resource in ("/v1/bundleIds", "/v1/profiles") and self.permit
+                 and self.permit.pop(0) == resource, "No approval for this Apple operation.")
+        headers = {"Authorization": bearer(self.cfg), "Accept": "application/json"}
+        payload = None
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps({"data": data}, separators=(",", ":")).encode()
+        # Direct verified TLS, fixed host, no redirects, cookies, proxies or retries.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_default_certs()
+        if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file() and not ctx.cert_store_stats().get("x509_ca"):
+            ctx.load_verify_locations("/etc/ssl/cert.pem")
+        c = http.client.HTTPSConnection(HOST, timeout=35, context=ctx)
+        try:
+            c.request(method, url, body=payload, headers=headers)
+            response = c.getresponse()
+            code = response.status
+            body = response.read(16*1024*1024 + 1)
+        except (OSError, http.client.HTTPException) as e:
+            why = "TLS verification failed. Check the guest clock and CA certificates." if isinstance(
+                e, ssl.SSLCertVerificationError) else "Check the guest's network and clock."
+            if data is not None:
+                why += " Write outcome unknown. Run with --check before retrying."
+            raise ValueError("Apple " + action + " / " + why) from None
+        finally:
+            c.close()
+        if code != (201 if data is not None else 200):
+            raise api_problem(code, body, action, data is not None)
+        need(len(body) <= 16*1024*1024, "Apple response too large.")
+        try:
+            page = json.loads(body)
+        except ValueError:
+            raise ValueError("Apple returned unreadable data. Run with --check before retrying.") from None
+        need(isinstance(page, dict) and "data" in page, "Malformed Apple response.")
+        return page
+
+    def rows(self, resource, **params):
+        url = resource + "?" + urllib.parse.urlencode({"limit": 100, **params})
+        seen = set()
+        while url:
+            need(url not in seen and len(seen) < 60, "Invalid or excessive Apple pagination.")
+            seen.add(url)
+            page = self.request(resource, url)
+            rows = page["data"]
+            need(isinstance(rows, list), "Expected an Apple resource list.")
+            for row in rows:
+                need(isinstance(row, dict) and isinstance(row.get("attributes"), dict),
+                     "Missing Apple resource attributes.")
+                yield row
+            link = (page.get("links") or {}).get("next")
+            if not link:
+                break
+            u = urllib.parse.urlsplit(link)
+            need(u.scheme == "https" and u.netloc == HOST and u.path == resource and not u.fragment,
+                 "Unexpected Apple pagination link.")
+            url = resource + "?" + u.query
+
+    def create(self, kind, **details):
+        path = "/v1/" + kind
+        row = self.request(path, path, dict(type=kind, **details))["data"]
+        need(isinstance(row, dict) and row.get("type") == kind, "Unexpected resource created. Run with --check.")
+        rid(row)
+        return row
+
+    def certificate(self):
+        query = {"filter[certificateType]": "DEVELOPMENT,IOS_DEVELOPMENT",
+                 "fields[certificates]": "certificateType,certificateContent"}
+        for row in self.rows("/v1/certificates", **query):
+            a = row["attributes"]
+            if a.get("certificateType") not in ("DEVELOPMENT", "IOS_DEVELOPMENT"):
+                continue
+            content = a.get("certificateContent")
+            if not content:
+                path = "/v1/certificates/" + rid(row)
+                content = self.request(path, path)["data"]["attributes"]["certificateContent"]
+            der = unbase64(content)
+            if hashlib.sha256(der).hexdigest() == self.cfg["certificate"]:
+                print("APPLE OK / existing development certificate matches the guest.", flush=True)
+                return rid(row)
+        raise ValueError("Apple did not return the development certificate in this profile. Check the team and certificate status.")
+
+    def device(self, selected):
+        query = {"filter[status]": "ENABLED", "fields[devices]": "udid,deviceClass,status"}
+        if len(selected) == 1:
+            query["filter[udid]"] = next(iter(selected))
+        choices = {}
+        for row in self.rows("/v1/devices", **query):
+            a = row["attributes"]
+            udid = a.get("udid", "").upper()
+            if udid in selected and a.get("deviceClass") == "IPAD" and a.get("status") == "ENABLED":
+                choices[udid] = rid(row)
+        need(choices, "No enabled iPad in the selected team matches the setup profile. No devices registered.")
+        if len(choices) > 1:
+            print("Several iPads match. Identify this iPad locally using its UDID suffix in Apple Developer.")
+            suffix = getpass.getpass("Last 6 or more UDID characters (hidden): ").strip().upper()
+            choices = {k:v for k,v in choices.items() if len(suffix) >= 6 and k.endswith(suffix)}
+            need(len(choices) == 1, "The suffix did not select a unique iPad.")
+        print("APPLE OK / one enabled iPad matched.", flush=True)
+        return next(iter(choices.items()))
+
+    def bundle_ids(self, bid):
+        # Fetch only identifiers and platforms to find existing explicit or wildcard IDs.
+        result = {}
+        for row in self.rows("/v1/bundleIds", **{"fields[bundleIds]": "identifier,platform"}):
+            a = row["attributes"]
+            label = a["identifier"]
+            if a.get("platform") not in ("UNIVERSAL", "IOS") or not covers(label, bid):
+                continue
+            need(label not in result, "Several Apple IDs cover this exact pattern. Review them before provisioning.")
+            result[label] = rid(row)
+        return result
+
+    def download(self, row):
+        attr = row.get("attributes") or {}
+        if not all(attr.get(name) for name in ("profileState", "profileType", "profileContent")):
+            path = "/v1/profiles/" + rid(row)
+            attr = self.request(path, path)["data"]["attributes"]
+        need(attr["profileState"] == "ACTIVE" and attr["profileType"] == DEV,
+             "Apple did not return an active iOS development profile.")
+        blob = unbase64(attr["profileContent"])
+        return blob, decode_profile(blob)
+
+    def lookup(self, bid):
+        ids = self.bundle_ids(bid)
+        for label in patterns(bid):
+            if label not in ids:
+                continue
+            best = None
+            path = "/v1/bundleIds/" + ids[label] + "/profiles"
+            for row in self.rows(path, **{"fields[profiles]": "profileType,profileState,profileContent"}):
+                a = row["attributes"]
+                if a["profileType"] != DEV or a["profileState"] != "ACTIVE":
+                    continue
+                blob, p = self.download(row)
+                if matches_profile(p, self.cfg, bid) and (not best or p["expiry"] > best[1]["expiry"]):
+                    best = blob, p
+            if best:
+                return ids.get(bid), best
+        return ids.get(bid), None
+
+    def provision(self, bid, existing, cert, device):
+        action = "a development profile" if existing else "the App ID and a development profile"
+        print("APPLE PLAN / create", action, "for", bid, "/ one existing certificate, one iPad.")
+        print("These records stay in Apple Developer even if installation is cancelled.")
+        need(input("Create these records in your developer team? [y/N] ").strip().lower() in ("y", "yes"),
+             "Cancelled before creating Apple records.")
+        self.permit = (["/v1/bundleIds"] if not existing else []) + ["/v1/profiles"]
+        label = "Henge " + re.sub(r"[^a-zA-Z0-9]", " ", bid)[-32:].strip() + " " + hashlib.sha256(bid.encode()).hexdigest()[:8]
+        if not existing:
+            row = self.create("bundleIds", attributes=dict(name=label, identifier=bid, platform="IOS"))
+            need(row["attributes"]["identifier"] == bid, "Apple returned a different bundle ID. Stopped before profile creation.")
+            existing = rid(row)
+            print("APP ID CREATED /", bid, flush=True)
+        attrs = dict(name=label + " Dev " + secrets.token_hex(4), profileType=DEV)
+        links = dict(bundleId={"data": dict(type="bundleIds", id=existing)},
+                     certificates={"data": [dict(type="certificates", id=cert)]},
+                     devices={"data": [dict(type="devices", id=device)]})
+        row = self.create("profiles", attributes=attrs, relationships=links)
+        print("PROFILE CREATED / verifying Apple's response.", flush=True)
+        blob, p = self.download(row)
+        need(p["pattern"] == bid and p["devices"] == {self.cfg["device"]} and
+             len(p["certs"]) == 1 and matches_profile(p, self.cfg, bid),
+             "New Apple profile did not exactly match this app, team, device and certificate. Stopped before signing.")
+        return blob, p
+
+
+def connect(args):
+    raw, p, cfg = seed_profile(args.seed.expanduser() if args.seed else SHARED / "HengeProbe.mobileprovision")
+    if not args.seed:
+        need(covers(p["pattern"], PROBE), "The default profile does not cover the installed Henge Probe.")
+    key, kid = key_path(args.key, setup=True)
+    issuer = getpass.getpass("App Store Connect Issuer ID (UUID, hidden): ").strip()
+    need(re.fullmatch("[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", issuer),
+         "Use the Issuer ID from Team Keys, including hyphens. The short Key ID comes from the filename.")
+    cfg.update(path=str(key), kid=kid, issuer=issuer)
+    print("CHECK / read-only App Store Connect requests.", flush=True)
+    api = Apple(cfg)
+    api.certificate()
+    cfg["device"], _ = api.device(p["devices"])
+    check = api.request("/v1/profiles", "/v1/profiles?limit=1&fields%5Bprofiles%5D=profileType")
+    need(isinstance(check["data"], list), "Could not verify provisioning profile read permission.")
+    found, available = api.lookup(SAMPLE)
+    print("ACCESS OK / certificate, device, bundle ID and profile reads succeeded.")
+    if available or matches_profile(p, cfg, SAMPLE):
+        print("SAMPLE / a profile already covers", SAMPLE)
+    else:
+        print("SAMPLE / would create", "a profile" if found else "an App ID and profile", "for", SAMPLE)
+    save_private(cache_id(p["pattern"], cfg), raw)
+    if available:
+        save_private(cache_id(available[1]["pattern"], cfg), available[0])
+    save_private(SETTINGS, json.dumps(cfg, sort_keys=True).encode())
+    print("CONNECTED / settings and profile cache saved privately. Keep the .p8 at its current path.")
+    print("No Apple changes. Write access is untested. Next run with --sample.")
+    return 0
+
+
+def settings():
+    state_folder()
+    need(SETTINGS.is_file() and not SETTINGS.is_symlink(), "Run --connect once to select this iPad and team.")
+    cfg = json.loads(SETTINGS.read_bytes())
+    need(isinstance(cfg, dict) and all(isinstance(cfg.get(k), str) and cfg[k] for k in
+         ("issuer", "path", "kid", "team", "certificate", "identity", "device")), "Invalid settings. Run --connect.")
+    need(cfg["identity"] in identities(), "Your original development signing identity is no longer valid. Check Keychain.")
+    return cfg
+
+
+def resolve(cfg, bid, args):
+    pair = None if args.refresh else cached(cfg, bid)
+    if pair:
+        show_profile("local cache", pair[1])
+        return pair
+    if args.offline:
+        raise ValueError("No matching cached profile. Offline mode made no Apple requests.")
+    api = Apple(cfg)
+    print("APPLE / looking for a matching active development profile.", flush=True)
+    cert = api.certificate()
+    _, device = api.device({cfg["device"]})
+    existing, pair = api.lookup(bid)
+    if pair:
+        show_profile("Apple", pair[1])
+    elif args.check:
+        print("PLAN / would ask before creating", "a profile" if existing else "an App ID and profile", "for", bid)
+        return None
+    else:
+        pair = api.provision(bid, existing, cert, device)
+        show_profile("new Apple profile", pair[1])
+    if not args.check:
+        save_private(cache_id(pair[1]["pattern"], cfg), pair[0])
+    return pair
+
+
+def target(args, root):
+    if args.ipa:
+        # Snapshot the input once before any API operation. Keep it outside Payload.
+        path = args.ipa.expanduser()
+        need(path.is_file() and path.suffix.lower() == ".ipa" and 0 < path.stat().st_size <= MAX_IPA,
+             "Expected one unsigned IPA up to 64 MiB.")
+        local = root / "input.ipa"
+        with path.open("rb") as src, local.open("xb") as dst:
+            for chunk in iter(lambda: src.read(BLOCK), b""):
+                need(dst.tell() + len(chunk) <= MAX_IPA, "Input grew beyond 64 MiB.")
+                dst.write(chunk)
+        bid, folder, exe, embedded = validate_input(local)
+        need(not embedded, "This command expects an unsigned app. Use the original Pilot 2 guest command for signed IPAs.")
+        need(bid.lower() not in ("com.henge.app", PROBE.lower()) and not bid.lower().startswith("com.apple."),
+             "Choose a separate ID for a new app. Existing Henge, Henge Probe and Apple app IDs are excluded.")
+        need(isinstance(exe, str), "Invalid main executable.")
+        app = extract_simple(local, root, folder, exe)
+    else:
+        bid = SAMPLE
+        app = None if args.check else make_sample(root)
+    if app is not None:
+        meta = plistlib.loads((app / "Info.plist").read_bytes())
+        need(meta["CFBundleIdentifier"] == bid and "iPhoneOS" in meta.get("CFBundleSupportedPlatforms", ["iPhoneOS"]),
+             "Expected an iOS device app with the original bundle ID.")
+    print("APP /", bid, flush=True)
+    return bid, app
+
+
+def run_auto(args):
+    if args.connect:
+        return connect(args)
+    if args.check and not SETTINGS.exists() and not args.ipa:
+        _, p, _ = seed_profile(SHARED / "HengeProbe.mobileprovision")
+        print("SAMPLE /", "covered" if covers(p["pattern"], SAMPLE) else "needs a different profile")
+        print("LOCAL CHECK OK / run --connect with the team key to verify Apple access.")
+        return 0
+    cfg = settings()
+    with tempfile.TemporaryDirectory(prefix="henge-auto-", dir=HOME) as d:
+        root = Path(d)
+        bid, app = target(args, root)
+        pair = resolve(cfg, bid, args)
+        if args.check:
+            print("CHECK OK / no changes to Apple, no signing or installation.")
+            return 0
+        blob, p = pair
+        profile = root / "app.mobileprovision"
+        profile.write_bytes(blob)
+        ent = signing_entitlements(p, cfg, bid)
+        path = sign_and_zip(app, profile, cfg["identity"], ent, root)
+        need(validate_input(path)[0] == bid, "Bundle ID changed during signing.")
+        print("SIGN OK / verified the signed app.", flush=True)
+        if args.sign_only:
+            print("SIGN TEST OK / temporary signed IPA discarded. No install requested.")
+            return 0
+        return send(path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
+    ap.add_argument("ipa", nargs="?", type=Path, help="path to a new, unsigned, standalone iOS app")
+    ap.add_argument("--connect", action="store_true", help="one-time account check and guest setup")
+    ap.add_argument("--key", type=Path, help="guest-local AuthKey_ID.p8 (default one in Downloads)")
+    ap.add_argument("--seed", type=Path, help="setup profile (default ~/Henge/HengeProbe.mobileprovision)")
+    ap.add_argument("--check", action="store_true", help="read-only plan, defaults to the sample")
+    ap.add_argument("--sample", action="store_true", help="use the distinct Henge Auto test app")
+    ap.add_argument("--sign-only", action="store_true", help="provision and test signing, skip install")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--offline", action="store_true", help="only use the local profile cache")
+    group.add_argument("--refresh", action="store_true", help="check Apple even when profiles are cached")
+    a = ap.parse_args()
+    if a.connect:
+        if any((a.ipa, a.check, a.sample, a.offline, a.refresh, a.sign_only)):
+            ap.error("--connect takes only --key and --seed")
+    elif a.key or a.seed:
+        ap.error("--key and --seed are only for --connect")
+    elif a.sample and a.ipa:
+        ap.error("choose one IPA or --sample")
+    elif a.sign_only and a.check:
+        ap.error("choose --check or --sign-only")
+    elif not (a.ipa or a.sample or a.check):
+        ap.print_help()
+        return 0
+    need(sys.platform == "darwin", "Run in your Henge macOS guest.")
+    os.umask(0o077)
+    # An advisory lock guards against two competing registrations or installs.
+    state_folder(not a.check)
+    if a.check:
+        return run_auto(a)
+    fd = os.open(STATE / "guest.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another Henge provisioning command is running.") from None
+        return run_auto(a)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ValueError as exc:
+        if type(exc) is ValueError:
+            sys.exit("STOP / " + str(exc))
+        sys.exit("STOP / invalid input, settings or Apple response.")
+    except (KeyError, TypeError, AttributeError, IndexError, RuntimeError, zipfile.BadZipFile, plistlib.InvalidFileException):
+        sys.exit("STOP / unexpected app, profile or Apple response format. No automatic retry.")
+    except sp.TimeoutExpired:
+        sys.exit("STOP / a macOS helper timed out.")
+    except (OSError, http.client.HTTPException) as exc:
+        sys.exit("STOP / local file, Keychain or Henge connection error (" + type(exc).__name__ + ").")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Interrupted. Check Apple and the iPad before retrying.")
