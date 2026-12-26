@@ -3,6 +3,8 @@
 """Henge 241 automatic development provisioning for the Henge guest.
 
   python3 -I henge-auto-241.py --inventory MyApp.ipa  # local, no account access
+  python3 -I henge-auto-241.py --inventory --clean-plan plan.json App.ipa
+  python3 -I henge-auto-241.py --offline --clean-plan plan.json --sign-only App.ipa
   python3 -I henge-auto-241.py --inspect-file-test  # Pilot 3 read-only lookup
   python3 -I henge-auto-241.py --update --offline ~/HengeFileTest241-v2.ipa
   python3 -I henge-auto-241.py --inspect-app com.seesharp24.HengeShareTest241
@@ -26,7 +28,11 @@ Flat dynamic frameworks need thin arm64 iOS device binaries, standard @rpath
 links and no custom entitlements. New installs accept Share extensions with
 a principal class, text or web URL activation and separate explicit profiles.
 Pilot 4 extension updates remain limited to the original Share Test fixture.
-Loose @rpath dylibs support --inventory and --offline --sign-only tests only.
+By default loose @rpath dylibs support inventory and local signing tests only.
+--clean-plan opts into a separate new install of a reviewed ad hoc IPA with a
+JIT helper and explicitly listed runtime libraries. Device support is experimental.
+It requires cached explicit profiles and preserves the increased memory request.
+It cannot update, provision, or reuse the original app ID.
 Libraries have no profile. --inventory works without setup.
 Default installs use Pilot 2's new-app transport. Pilot 3 upgrades require both
 --update and --offline, and only accept File Test build 1 to 2. 64 MiB max.
@@ -268,6 +274,7 @@ class Layout(NamedTuple):
     # dependencies during inventory. No profile or entitlements for libraries.
     libraries: tuple = ()
     extensions: tuple = ()
+    plan: "CleanPlan | None" = None
 
     @property
     def dylibs(self):
@@ -280,6 +287,131 @@ class Layout(NamedTuple):
     def binaries(self, exe):
         return ({exe, *self.dylibs} | {p + "/" + Path(p).stem for p in self.frameworks}
                 | {ext.path + "/" + ext.executable for ext in self.extensions})
+
+
+INCREASED_MEMORY = "com.apple.developer.kernel.increased-memory-limit"
+DEBUGGABLE = "get-task-allow"
+APP_ID = "application-identifier"
+TEAM_ID = "com.apple.developer.team-identifier"
+
+
+class CleanPlan(NamedTuple):
+    """An explicitly reviewed ad hoc archive for a separate development install."""
+    source_sha256: str
+    source_id: str
+    new_id: str
+    helper_path: str
+    helper_class: str
+    display_name: str
+    url_scheme: str
+    runtime_libraries: tuple
+
+    @property
+    def child_id(self):
+        return self.new_id + ".jithelper"
+
+    @classmethod
+    def read(cls, path, ipa, bid, layout):
+        path = path.expanduser()
+        need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 65536,
+             "Expected a local clean-install JSON plan.")
+        data = json.loads(path.read_bytes())
+        need(isinstance(data, dict) and set(data) == set(cls._fields) and
+             all(isinstance(data[k], str) for k in cls._fields if k != "runtime_libraries")
+             and isinstance(data["runtime_libraries"], list), "Invalid clean-install plan fields.")
+        data["runtime_libraries"] = tuple(data["runtime_libraries"])
+        plan = cls(**data)
+        need(plan.source_sha256 == digest_file(ipa) and plan.source_id == bid,
+             "Clean-install plan does not match this IPA and bundle ID.")
+        check_target(plan.new_id)
+        check_target(plan.child_id)
+        need(plan.new_id.lower() not in {bid.lower(), FILE_TEST.lower(), SHARE_APP.lower(), SHARE_ID.lower(),
+                                         SAMPLE.lower(), (bid + ".jithelper").lower()}
+             and not plan.new_id.lower().startswith(bid.lower() + "."),
+             "Use a distinct new bundle ID outside the original app namespace.")
+        need(len(layout.extensions) == 1 and layout.extensions[0].path == plan.helper_path
+             and layout.extensions[0].bid == bid + ".jithelper"
+             and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", plan.helper_class, re.ASCII),
+             "Expected one reviewed JIT helper with the original parent ID.")
+        need(plan.runtime_libraries == layout.dylibs,
+             "Runtime libraries differ from the reviewed list of sorted paths.")
+        need(plan.display_name.isprintable() and 1 <= len(plan.display_name.strip()) <= 64 and
+             re.fullmatch(r"[a-z][a-z0-9.+-]{1,63}", plan.url_scheme),
+             "Invalid clean-install name or URL scheme.")
+        return plan
+
+
+def validate_extension(meta, parent, plan):
+    if not plan:
+        return validate_share(meta, parent)
+    bid = parent["CFBundleIdentifier"]
+    need(bid in (plan.source_id, plan.new_id) and meta.get("CFBundleIdentifier") == bid + ".jithelper"
+         and meta.get("CFBundlePackageType") == "XPC!", "Incorrect JIT helper identity.")
+    for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+        value = parent.get(key)
+        need(isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", value)
+             and meta.get(key) == value, "JIT helper version differs from parent.")
+    need(meta.get("NSExtension") == {"NSExtensionPointIdentifier": "com.apple.ar.viewer",
+                                     "NSExtensionPrincipalClass": plan.helper_class},
+         "Unexpected JIT helper entry point.")
+
+
+def check_ad_hoc(obj):
+    result = sp.run(["/usr/bin/codesign", "-dv", obj], capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    need(result.returncode == 0 and b"Signature=adhoc" in result.stderr.splitlines(),
+         "Clean install expects existing ad hoc signatures.")
+    run(["/usr/bin/codesign", "--verify", "--strict", obj], "Verify input " + obj.name)
+
+
+def check_signed_identifier(bundle, expected):
+    details = sp.run(["/usr/bin/codesign", "-dv", bundle], capture_output=True,
+                     env={**os.environ, "LC_ALL": "C"})
+    need(details.returncode == 0 and b"Identifier=" + expected.encode("ascii") in details.stderr.splitlines(),
+         "Signature identifier differs from the clean-install target.")
+
+
+def check_input_identity(bundle, bid, *, parent):
+    # Only identity fields may be replaced. Never silently drop a capability.
+    raw = run(["/usr/bin/codesign", "-d", "--entitlements", ":-", bundle], "Inspect input claims")
+    ent = plistlib.loads(raw) if raw else {}
+    expected = {APP_ID, DEBUGGABLE} | ({TEAM_ID, INCREASED_MEMORY} if parent else set())
+    need(isinstance(ent, dict) and set(ent) == expected and ent.get(DEBUGGABLE) is True
+         and (not parent or ent.get(INCREASED_MEMORY) is True), "Unsupported input entitlement set.")
+    appid = ent[APP_ID]
+    need(isinstance(appid, str) and appid.partition(".")[0] and appid.partition(".")[2] == bid,
+         "Input application identifier and bundle ID differ.")
+
+
+def prepare_clean_copy(app, layout):
+    """Edit only structured metadata in the private temporary app, never executable bytes."""
+    plan = layout.plan
+    ext, = layout.extensions
+    child = app / ext.path
+    parent = plistlib.loads((app / "Info.plist").read_bytes())
+    helper = plistlib.loads((child / "Info.plist").read_bytes())
+    need(parent["CFBundleIdentifier"] == plan.source_id and helper["CFBundleIdentifier"] == ext.bid,
+         "Clean-install source IDs changed.")
+    tasks = parent.get("BGTaskSchedulerPermittedIdentifiers", [])
+    need(isinstance(tasks, list) and all(isinstance(t, str) and t.startswith(plan.source_id + ".") for t in tasks),
+         "Background tasks must belong to the source application.")
+    if tasks:
+        parent["BGTaskSchedulerPermittedIdentifiers"] = [plan.new_id + t[len(plan.source_id):] for t in tasks]
+    urls = parent.get("CFBundleURLTypes")
+    need(isinstance(urls, list) and len(urls) == 1 and isinstance(urls[0], dict)
+         and urls[0].get("CFBundleURLName") == plan.source_id and
+         isinstance(urls[0].get("CFBundleURLSchemes"), list) and len(urls[0]["CFBundleURLSchemes"]) == 1
+         and plan.url_scheme.casefold() != urls[0]["CFBundleURLSchemes"][0].casefold(),
+         "Expected a distinct URL scheme for the separate install.")
+    urls[0].update(CFBundleURLName=plan.new_id, CFBundleURLSchemes=[plan.url_scheme])
+    parent.update(CFBundleIdentifier=plan.new_id, CFBundleDisplayName=plan.display_name)
+    helper["CFBundleIdentifier"] = plan.child_id
+    validate_extension(helper, parent, plan)
+    for obj, info in [(app, parent), (child, helper)]:
+        (obj / "Info.plist").write_bytes(plistlib.dumps(info, sort_keys=False))
+    print("CLEAN INSTALL /", plan.new_id, "/", plan.display_name, "/ build", parent["CFBundleVersion"])
+    print("HELPER /", plan.child_id, "/ required / increased memory required on parent")
+    print("RUNTIME /", len(layout.dylibs), "reviewed loose libraries / device acceptance untested")
+    return layout._replace(extensions=(ext._replace(bid=plan.child_id),))
 
 
 def executable_name(name):
@@ -360,9 +492,11 @@ def install_name(relative):
 
 
 def signing_order(layout, nodes):
-    """All libraries must be reachable from at least one executable."""
+    """Follow static dependencies from executables and any reviewed runtime libraries."""
     names = {install_name(p): p for p in layout.libraries}
     todo = ["main"] + [ext.path for ext in layout.extensions]
+    if layout.plan:
+        todo.extend(install_name(p) for p in layout.plan.runtime_libraries)
     reached = set()
     while todo:
         name = todo.pop()
@@ -372,8 +506,8 @@ def signing_order(layout, nodes):
             todo.extend(nodes[name])
     need(len(reached) == len(nodes), "Unreferenced embedded framework or library.")
     try:
-        return Layout(tuple(names[n] for n in TopologicalSorter(nodes).static_order() if n in names),
-                      layout.extensions)
+        ordered = tuple(names[n] for n in TopologicalSorter(nodes).static_order() if n in names)
+        return layout._replace(libraries=ordered)
     except CycleError:
         raise ValueError("Cyclic embedded library dependencies.") from None
 
@@ -409,8 +543,10 @@ def extract_framework_app(z, root, folder, exe, layout, fixture):
             continue
         if inner.rpartition("/")[0] in signatures:
             need(parts[-1] == "CodeResources", "Unexpected signature resource.")
-            continue
-        need("_codesignature" not in inner.lower().split("/"), "Unexpected signature directory.")
+            if not layout.plan:
+                continue
+        else:
+            need("_codesignature" not in inner.lower().split("/"), "Unexpected signature directory.")
         need(inner not in children and inner not in ("Frameworks", "PlugIns"), "Expected a bundle directory.")
         files.add(inner)
         dest = app / inner
@@ -426,7 +562,11 @@ def extract_framework_app(z, root, folder, exe, layout, fixture):
 
     required = executables | {"Info.plist"} | {child + "/Info.plist" for child in children}
     need(required <= files, "Missing or incorrectly cased bundle executable or Info.plist.")
-    nodes = {}
+    if layout.plan:
+        for path in [*layout.libraries, *(e.path for e in layout.extensions), ""]:
+            check_ad_hoc(app / path)
+        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], "Verify original nested app")
+    nodes, minimums = {}, {}
     ids = set()
     extensions = {ext.path: ext for ext in layout.extensions}
     for relative in ["", *children]:
@@ -464,13 +604,18 @@ def extract_framework_app(z, root, folder, exe, layout, fixture):
             app_minimum = minimum
             need(not loads or "@executable_path/Frameworks" in rpaths, "Missing app framework runpath.")
         elif extension:
-            validate_share(meta, parent)
+            validate_extension(meta, parent, layout.plan)
             need(bid == extension.bid, "Extension ID changed after inventory.")
             need(not loads or SHARE_RUNPATH in rpaths, "Extension cannot find the containing app's framework.")
-            need(minimum == app_minimum, "Share extension minimum OS must match the app.")
-        else:
+            if not layout.plan:
+                need(minimum == app_minimum, "Share extension minimum OS must match the app.")
+        elif not layout.plan:
             need(minimum <= app_minimum, "Framework requires a newer iOS version than the app.")
-        check_claims(binary, {})
+        if layout.plan and not library:
+            check_input_identity(base, bid, parent=not relative)
+        else:
+            check_claims(binary, {})
+        minimums[key] = minimum
         nodes[key] = loads
         purpose = "DYLIB / no entitlements" if library else "EXECUTE / application ID and team"
         print("CODE /", base.relative_to(root), "/", bid, "/ arm64 iOS", declared, "/", purpose)
@@ -481,11 +626,22 @@ def extract_framework_app(z, root, folder, exe, layout, fixture):
         minimum, loads, rpaths = device_binary(binary, key)
         need(minimum <= app_minimum, "Library requires a newer iOS version than the app.")
         check_claims(binary, {})
+        minimums[key] = minimum
         nodes[key] = loads
+        use = "reviewed runtime library" if layout.plan else "local signing test only"
         print("CODE /", binary.relative_to(root), "/ arm64 iOS", minimum >> 16,
-              "/ DYLIB / no entitlements / local signing test only")
+              "/ DYLIB / no entitlements /", use)
         print("LINK /", key, "/ loads", ", ".join(loads) or "system only", "/ runpaths", ", ".join(rpaths) or "none")
-    return app, signing_order(layout, nodes)
+    layout = signing_order(layout, nodes)
+    if layout.plan:
+        # A framework used only by a newer extension need not load in the app.
+        for node, loads in nodes.items():
+            need(all(minimums[dep] <= minimums[node] for dep in loads),
+                 "Dependency requires a newer iOS version than its loader.")
+        latest = max(minimums.values())
+        print(f"FULL LAYOUT / requires iOS {latest >> 16}.{(latest >> 8) & 255}.{latest & 255} or later")
+        layout = prepare_clean_copy(app, layout)
+    return app, layout
 
 
 def extract_simple(path,root,folder,exe):
@@ -532,6 +688,11 @@ def verify_framework_archive(path, app, layout, profile, ent, root, children):
             dest.chmod(0o755 if is_code else 0o644)
     outer = check / folder
     parent = plistlib.loads((outer / "Info.plist").read_bytes())
+    if layout.plan:
+        need(bid == layout.plan.new_id and parent.get("CFBundleDisplayName") == layout.plan.display_name
+             and parent == plistlib.loads((app / "Info.plist").read_bytes()),
+             "Clean-install app metadata changed during packaging.")
+        check_signed_identifier(outer, bid)
     need((outer / "embedded.mobileprovision").read_bytes() == profile.read_bytes(),
          "Signed profile differs from the selected profile.")
     for relative in layout.libraries:
@@ -543,11 +704,14 @@ def verify_framework_archive(path, app, layout, profile, ent, root, children):
         child_profile, child_ent = children[ext.bid]
         child = outer / ext.path
         need((child / "embedded.mobileprovision").read_bytes() == child_profile.read_bytes(),
-             "Share profile changed during packaging.")
-        validate_share(plistlib.loads((child / "Info.plist").read_bytes()), parent)
-        run(["/usr/bin/codesign", "--verify", "--strict", child], "Verify repacked Share extension")
+             "Extension profile changed during packaging.")
+        validate_extension(plistlib.loads((child / "Info.plist").read_bytes()), parent, layout.plan)
+        if layout.plan:
+            check_signed_identifier(child, ext.bid)
+        run(["/usr/bin/codesign", "--verify", "--strict", child], "Verify repacked extension")
         check_claims(child / ext.executable, child_ent)
-        print("SHARE SIGN OK /", ext.bid, "/ child profile, claims and signature verified")
+        print("HELPER SIGN OK /" if layout.plan else "SHARE SIGN OK /", ext.bid,
+              "/ child profile, claims and signature verified")
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", outer], "Verify repacked application")
     check_claims(outer / exe, ent)
     print("NESTED SIGN OK /", bid, "/", len(layout.frameworks), "dynamic framework(s) /",
@@ -562,13 +726,16 @@ def sign_target(bundle, profile, identity, ent, plist):
 
 
 def validate_signing_plan(app, layout, profile, ent, children):
-    need(set(children) == {ext.bid for ext in layout.extensions}, "Missing or unexpected Share signing plan.")
+    need(set(children) == {ext.bid for ext in layout.extensions}, "Missing or unexpected extension signing plan.")
     need({p.name for p in (app / "PlugIns").glob("*")} == {Path(ext.path).name for ext in layout.extensions}
          and {p.name for p in (app / "Frameworks").glob("*")} == {Path(p).name for p in layout.libraries},
          "Embedded code differs from the validated inventory.")
     if not children:
         return
     parent = plistlib.loads((app / "Info.plist").read_bytes())
+    if layout.plan:
+        need(parent.get("CFBundleIdentifier") == layout.plan.new_id
+             and set(children) == {layout.plan.child_id}, "Unexpected clean-install signing IDs.")
     team_key = "com.apple.developer.team-identifier"
     app_key = "application-identifier"
     team = ent.get(team_key)
@@ -576,14 +743,20 @@ def validate_signing_plan(app, layout, profile, ent, children):
     for bid, (path, claims) in [(parent["CFBundleIdentifier"], (profile, ent)), *children.items()]:
         digest = digest_file(path)
         prefix, _, suffix = claims.get(app_key, "").partition(".")
-        need(set(claims) == {app_key, team_key} and team and team == claims[team_key]
-             and prefix and suffix == bid and digest not in used, "Mismatched Share signing plan.")
+        required = set()
+        if layout.plan:
+            required.add(DEBUGGABLE)
+            if bid == layout.plan.new_id:
+                required.add(INCREASED_MEMORY)
+        need(set(claims) == {app_key, team_key} | required and all(claims[k] is True for k in required)
+             and team and team == claims[team_key] and prefix and suffix == bid and digest not in used,
+             "Mismatched extension signing plan.")
         used.add(digest)
     for ext in layout.extensions:
         meta = plistlib.loads((app / ext.path / "Info.plist").read_bytes())
         need(meta.get("CFBundleIdentifier") == ext.bid and meta.get("CFBundleExecutable") == ext.executable,
-             "Share extension changed since inventory.")
-        validate_share(meta, parent)
+             "Extension changed since inventory.")
+        validate_extension(meta, parent, layout.plan)
 
 
 def sign_and_zip(app, profile, identity, ent, root, layout, children):
@@ -599,8 +772,8 @@ def sign_and_zip(app, profile, identity, ent, root, layout, children):
     for index, ext in enumerate(layout.extensions):
         child_profile, child_ent = children[ext.bid]
         child = app / ext.path
-        sign_target(child, child_profile, identity, child_ent, root / f"share-{index}.plist")
-        run(["/usr/bin/codesign", "--verify", "--strict", child], "Share signature verification")
+        sign_target(child, child_profile, identity, child_ent, root / f"extension-{index}.plist")
+        run(["/usr/bin/codesign", "--verify", "--strict", child], "Extension signature verification")
         check_claims(child / ext.executable, child_ent)
     sign_target(app, profile, identity, ent, root / "signing.plist")
     # The workspace stays private. Preserve normal device bundle modes inside the IPA.
@@ -826,6 +999,7 @@ def decode_profile(blob):
             expiry = expiry.replace(tzinfo=UTC)
         return dict(team=team, prefix=prefix, pattern=allowed[len(prefix)+1:],
                     devices={d.upper() for d in devices}, expiry=expiry, certs=certs,
+                    increased_memory=ent.get(INCREASED_MEMORY) is True,
                     development=("iOS" in p.get("Platform", ["iOS"]) and bool(devices)
                                  and ent.get("get-task-allow") is True and not p.get("ProvisionsAllDevices")))
     except (TypeError, KeyError, IndexError, ValueError, AttributeError, plistlib.InvalidFileException):
@@ -865,10 +1039,18 @@ def matches_profile(p, cfg, bid):
                     apple_identity(c) == cfg["identity"] for c in p["certs"]))
 
 
-def signing_entitlements(p, cfg, bid):
+def signing_entitlements(p, cfg, bid, plan=None):
     need(matches_profile(p, cfg, bid), "Profile, app, team, device or certificate mismatch.")
-    return {"application-identifier": p["prefix"] + "." + bid,
-            "com.apple.developer.team-identifier": p["team"]}
+    ent = {APP_ID: p["prefix"] + "." + bid, TEAM_ID: p["team"]}
+    if plan:
+        need(bid in (plan.new_id, plan.child_id) and p["pattern"] == bid and p["development"],
+             "Clean installs require a distinct explicit development profile for each app.")
+        ent[DEBUGGABLE] = True
+        if bid == plan.new_id:
+            need(p.get("increased_memory") is True,
+                 "The app profile lacks Increased Memory Limit. Stopped before signing.")
+            ent[INCREASED_MEMORY] = True
+    return ent
 
 
 def cache_id(pattern, cfg):
@@ -1310,6 +1492,10 @@ def target(args, root):
         need(not embedded, "This command expects an unsigned app. Use the original Pilot 2 guest command for signed IPAs.")
         check_target(bid)
         need(isinstance(exe, str), "Invalid main executable.")
+        clean = getattr(args, "clean_plan", None)
+        if clean:
+            need(not args.update and (args.inventory or args.offline),
+                 "A clean-install plan is only for inventory or an offline new install.")
         if args.update:
             if args.from_build is None:
                 need(bid == FILE_TEST, "Pilot 4 updates require --from-build with the exact installed build.")
@@ -1321,7 +1507,10 @@ def target(args, root):
             fixture = bid == SHARE_APP
             need(bid.lower() not in (SHARE_APP.lower(), SHARE_ID.lower()) or fixture,
                  "Expected the original Share Test parent ID.")
-            if layout.dylibs:
+            if clean:
+                need(not fixture and bid.lower() != FILE_TEST.lower(), "Cannot remap a reserved fixture.")
+                layout = layout._replace(plan=CleanPlan.read(clean, local, bid, layout))
+            elif layout.dylibs:
                 need(not args.update and (args.inventory or (getattr(args, "sign_only", False) and args.offline)),
                      "Use --inventory or --offline --sign-only for loose dynamic libraries. "
                      "For iOS installation, package custom libraries as frameworks.")
@@ -1331,6 +1520,8 @@ def target(args, root):
                 need(not ((layout.libraries or layout.extensions) and bid.casefold() == FILE_TEST.casefold()),
                      "File Test cannot contain embedded code.")
                 app, layout = extract_framework_app(z, root, folder, exe, layout, fixture)
+                if layout.plan:
+                    bid = layout.plan.new_id
             else:
                 app = extract_simple(local, root, folder, exe)
     else:
@@ -1362,6 +1553,10 @@ def run_auto(args):
             pair = profiles.get(bid)
         else:
             pair = resolve(cfg, bid, args)
+        if layout.plan:
+            for target_id, (_, matched) in profiles.items():
+                signing_entitlements(matched, cfg, target_id, layout.plan)
+            print("CAPABILITIES OK / debugging on both targets, Increased Memory Limit on parent")
         if args.check:
             print("CHECK OK / no changes to Apple, no signing or installation.")
             return 0
@@ -1370,11 +1565,11 @@ def run_auto(args):
             child_blob, child_p = profiles[ext.bid]
             child_path = root / f"extension-{index}.mobileprovision"
             child_path.write_bytes(child_blob)
-            children[ext.bid] = (child_path, signing_entitlements(child_p, cfg, ext.bid))
+            children[ext.bid] = (child_path, signing_entitlements(child_p, cfg, ext.bid, layout.plan))
         blob, p = pair
         profile = root / "app.mobileprovision"
         profile.write_bytes(blob)
-        ent = signing_entitlements(p, cfg, bid)
+        ent = signing_entitlements(p, cfg, bid, layout.plan)
         path = sign_and_zip(app, profile, cfg["identity"], ent, root, layout, children)
         need(validate_input(path)[0] == bid, "Bundle ID changed during signing.")
         if args.update:
@@ -1400,6 +1595,7 @@ def main():
     ap.add_argument("ipa", nargs="?", type=Path, help="path to an unsigned iOS app")
     ap.add_argument("--inventory", action="store_true", help="inspect an unsigned arm64 IPA locally without credentials")
     ap.add_argument("--update", action="store_true", help="explicit in-place upgrade, requires --offline")
+    ap.add_argument("--clean-plan", type=Path, help="reviewed ad hoc IPA plan, offline new installs only")
     ap.add_argument("--from-build", help="Pilot 4 expected installed build, required except for File Test")
     ap.add_argument("--inspect-app", metavar="ID", help="Pilot 4 read-only lookup of one installed user app")
     ap.add_argument("--inspect-file-test", action="store_true", help="Pilot 3 read-only File Test lookup")
@@ -1413,9 +1609,13 @@ def main():
     group.add_argument("--offline", action="store_true", help="only use the local profile cache")
     group.add_argument("--refresh", action="store_true", help="check Apple even when profiles are cached")
     a = ap.parse_args()
+    if a.clean_plan is not None and (not a.ipa or a.update or a.from_build is not None or
+            a.connect or a.sample or a.inspect_app is not None or a.inspect_file_test or
+            a.key or a.seed or a.refresh or not (a.offline or a.inventory)):
+        ap.error("--clean-plan requires one IPA and --offline or --inventory, never an update")
     if a.inventory:
-        if not a.ipa or len(sys.argv) != 3:
-            ap.error("--inventory takes only an unsigned IPA")
+        if not a.ipa or (not a.clean_plan and len(sys.argv) != 3) or a.check or a.sign_only or a.offline:
+            ap.error("--inventory takes an IPA and optional --clean-plan")
         with tempfile.TemporaryDirectory(prefix="henge-inventory-") as temp:
             target(a, Path(temp))
         print("INVENTORY OK / no provisioning, signing or installation.")
