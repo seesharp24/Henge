@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Henge 241 automatic development provisioning for the Henge guest.
 
+  python3 -I henge-auto-241.py --inventory MyApp.ipa  # local, no account access
   python3 -I henge-auto-241.py --inspect-file-test  # Pilot 3 read-only lookup
   python3 -I henge-auto-241.py --update --offline ~/HengeFileTest241-v2.ipa
   python3 -I henge-auto-241.py --connect    # verify Apple access, save local settings
   python3 -I henge-auto-241.py --check      # read-only plan for a new test app
   python3 -I henge-auto-241.py --sample     # compile, provision, sign and ask Henge to install
-  python3 -I henge-auto-241.py MyApp.ipa    # your own unsigned, standalone iOS app
+  python3 -I henge-auto-241.py MyApp.ipa    # unsigned iOS app, optionally with dynamic frameworks
   python3 -I henge-auto-241.py --check MyApp.ipa
 
 Setup uses HengeProbe.mobileprovision to identify the development team, Keychain
@@ -19,12 +20,15 @@ The full install command first checks local profiles, then Apple. It prompts
 before creating an explicit bundle ID or iOS development profile. No certificate,
 device registration, existing identifier or profile is modified or deleted.
 The iPad confirmation is separate. Cancelling it leaves any new Apple records.
+Flat dynamic frameworks need thin arm64 iOS device binaries, standard @rpath
+links and no custom entitlements. Extensions and loose dylibs are unsupported.
+Only the outer application is provisioned. --inventory works without setup.
 Default installs use Pilot 2's new-app transport. Pilot 3 upgrades require both
 --update and --offline, and only accept File Test build 1 to 2. 64 MiB max.
 """
 import argparse, base64, binascii, datetime, fcntl, getpass, hashlib, http.client
 import json, os, plistlib, re, secrets, shutil, ssl, stat, subprocess as sp, sys
-import tempfile, time, urllib.parse, zipfile
+import struct, tempfile, time, unicodedata, urllib.parse, zipfile
 from pathlib import Path
 
 HOME = Path.home()
@@ -151,11 +155,14 @@ def validate_input(path):
         seen=set()
         for i in items:
             fn=i.filename.removesuffix("/")
-            need(i.filename == i.orig_filename and all(ord(ch)>=32 for ch in fn), "Invalid ZIP path.")
+            need(i.filename == i.orig_filename and fn.isprintable(), "Invalid ZIP path.")
+            key = unicodedata.normalize("NFC", fn).casefold()
+            need(stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFDIR if i.is_dir() else stat.S_IFREG),
+                 "Expected regular ZIP members without links.")
             need("\\" not in fn and all(s not in ("",".","..") for s in fn.split("/")) and
-                 not stat.S_ISLNK(i.external_attr>>16) and fn.casefold() not in seen and not (i.flag_bits&1),
+                 key not in seen and not (i.flag_bits&1),
                  "Unsafe, encrypted or duplicate ZIP member.")
-            seen.add(fn.casefold())
+            seen.add(key)
         infos=[i for i in items if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist",i.filename)]
         need(len(infos)==1 and infos[0].file_size<=524288,"Expected one iOS application.")
         folder=infos[0].filename.rsplit("/",1)[0]
@@ -167,6 +174,174 @@ def validate_input(path):
         need(isinstance(appid,str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+",appid) and len(appid)<=180 and
              meta.get("CFBundlePackageType")=="APPL","Invalid iOS app metadata.")
         return appid,folder,meta.get("CFBundleExecutable",""),folder+"/embedded.mobileprovision" in z.namelist()
+
+# Flat iOS frameworks only. All archive reads are bounded by validate_input.
+MACH_MAGICS = {bytes.fromhex(m) for m in
+               ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
+
+
+def device_binary(path, framework):
+    """Read the thin arm64 Mach-O header and load commands without loading code."""
+    with path.open("rb") as f:
+        header = f.read(32)
+        need(len(header) == 32, "Truncated Mach-O header.")
+        magic, cpu, subtype, kind, count, size = struct.unpack_from("<6I", header)
+        need((magic, cpu, subtype & 0xffffff) == (0xfeedfacf, 0x0100000c, 0),
+             "Expected a thin arm64 device binary, not a static archive or universal binary.")
+        need(kind == (6 if framework else 2), "Expected a dynamic framework or app executable.")
+        need(0 < count <= 4096 and count * 8 <= size <= 1024 * 1024, "Invalid load command count or size.")
+        commands = f.read(size)
+        need(len(commands) == size, "Truncated load commands.")
+    offset = 0
+    versions, names, loads, rpaths = [], [], [], []
+    for _ in range(count):
+        need(offset + 8 <= size, "Missing load command.")
+        cmd, length = struct.unpack_from("<II", commands, offset)
+        need(length >= 8 and length % 8 == 0 and offset + length <= size, "Malformed load command.")
+        block = commands[offset:offset+length]
+        offset += length
+        if cmd == 0x32:  # LC_BUILD_VERSION
+            need(length >= 24, "Missing device platform.")
+            platform, minimum = struct.unpack_from("<II", block, 8)
+            need(platform == 2 and minimum > 0, "Only physical iOS builds are supported.")
+            versions.append(minimum)
+        elif cmd in (0xc, 0xd, 0x80000018, 0x8000001f, 0x20, 0x80000023, 0x8000001c):
+            # LOAD, ID, WEAK, REEXPORT, LAZY, UPWARD, RPATH.
+            rpath = cmd == 0x8000001c
+            base = 12 if rpath else 24
+            need(length >= base, "Truncated library command.")
+            start, = struct.unpack_from("<I", block, 8)
+            need(base <= start < length and b"\0" in block[start:], "Invalid library name.")
+            raw = block[start:].split(b"\0", 1)[0]
+            need(raw and all(32 <= c <= 126 for c in raw), "Invalid library path.")
+            value = raw.decode("ascii")
+            need(".." not in value.split("/"), "Parent traversal in library path.")
+            if rpath:
+                need(value in ("/usr/lib/swift", "@executable_path/Frameworks"), "Unsupported runpath.")
+                rpaths.append(value)
+            elif cmd == 0xd:
+                names.append(value)
+            elif not value.startswith(("/System/Library/Frameworks/", "/usr/lib/")):
+                need(value.startswith("@rpath/"), "Unsupported embedded library path.")
+                loads.append(value)
+    need(offset == size and len(versions) == 1, "Expected one unambiguous device platform.")
+    need(names == (["@rpath/" + framework + "/" + path.name] if framework else []),
+         "Framework install name does not match its embedded path.")
+    return versions[0], loads, rpaths
+
+
+def check_claims(binary, expected):
+    result = sp.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(binary)],
+                    capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    need(result.returncode == 0 or (not expected and b"not signed at all" in result.stderr),
+         "Unable to inspect executable entitlements.")
+    claims = plistlib.loads(result.stdout) if result.stdout else {}
+    need(claims == expected, "Unexpected executable entitlements. Capabilities must be preserved explicitly.")
+
+
+def framework_layout(z, folder):
+    bundles = set()
+    for entry in z.infolist():
+        if not entry.filename.startswith(folder + "/"):
+            continue
+        parts = entry.filename[len(folder)+1:].rstrip("/").split("/")
+        if any(part.lower().endswith((".appex", ".xpc", ".dylib")) for part in parts):
+            raise ValueError("Extensions, XPC services and loose dynamic libraries are unsupported.")
+        if parts[0].lower() == "frameworks" and len(parts) > 1:
+            need(parts[0] == "Frameworks" and re.fullmatch(r"[A-Za-z0-9_+-]+\.framework", parts[1]),
+                 "Only flat dynamic frameworks are supported in Frameworks.")
+            bundles.add(parts[1])
+    return sorted(bundles)
+
+
+def extract_framework_app(z, root, folder, exe, bundles):
+    """Inventory, extract and validate a flat device application before provisioning."""
+    app = root / folder
+    children = ["Frameworks/" + b for b in bundles]
+    executables = {exe} | {child + "/" + Path(child).stem for child in children}
+    signatures = {"_CodeSignature"} | {child + "/_CodeSignature" for child in children}
+    need(re.fullmatch(r"[A-Za-z0-9_ .+-]+", exe) and exe not in (".", ".."), "Invalid main executable.")
+    prefixes, files = {}, set()
+    for item in z.infolist():
+        if not item.filename.startswith(folder + "/"):
+            continue
+        inner = item.filename[len(folder)+1:].rstrip("/")
+        if not inner:
+            continue
+        parts = inner.split("/")
+        need(len(parts) <= 64 and len(inner.encode()) <= 1024, "Excessive bundle path depth or length.")
+        for count in range(1, len(parts)+1):
+            part = "/".join(parts[:count])
+            key = unicodedata.normalize("NFC", part).casefold()
+            need(prefixes.setdefault(key, part) == part, "Ambiguous normalized bundle paths.")
+            if parts[count-1].lower().endswith((".app", ".framework", ".dylib", ".appex", ".xpc",
+                                               ".mobileprovision", ".p8", ".p12", ".a")):
+                need(part in children, "Unsupported nested code, signing data or framework layout.")
+        if item.is_dir():
+            continue
+        if inner.rpartition("/")[0] in signatures:
+            need(parts[-1] == "CodeResources", "Unexpected signature resource.")
+            continue
+        need("_codesignature" not in inner.lower().split("/"), "Unexpected signature directory.")
+        need(inner not in children and inner != "Frameworks", "Expected a framework directory.")
+        files.add(inner)
+        dest = app / inner
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with z.open(item) as source, dest.open("xb") as out:
+            head = source.read(8)
+            if inner not in executables:
+                need(head[:4] not in MACH_MAGICS and head != b"!<arch>\n" and not head.startswith(b"#!"),
+                     "Unexpected executable or archive in resources.")
+            out.write(head)
+            shutil.copyfileobj(source, out, BLOCK)
+        dest.chmod(0o755 if inner in executables else 0o644)
+
+    required = executables | {"Info.plist"} | {child + "/Info.plist" for child in children}
+    need(required <= files, "Missing or incorrectly cased bundle executable or Info.plist.")
+    nodes = {}
+    ids = set()
+    for base in [app] + [app / child for child in children]:
+        framework = base.name if base != app else None
+        name = base.stem if framework else exe
+        info = base / "Info.plist"
+        binary = base / name
+        need(info.is_file() and info.stat().st_size <= 524288 and binary.is_file(),
+             "Bundle missing its executable or valid Info.plist.")
+        meta = plistlib.loads(info.read_bytes())
+        need(isinstance(meta, dict) and meta.get("CFBundleExecutable") == name and
+             meta.get("CFBundlePackageType") == ("FMWK" if framework else "APPL") and
+             meta.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Bundle type, executable or platform mismatch.")
+        bid = meta.get("CFBundleIdentifier")
+        need(isinstance(bid, str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bid)
+             and len(bid) <= 180 and bid.lower() not in ids, "Invalid or duplicate bundle identifier.")
+        ids.add(bid.lower())
+        minimum, loads, rpaths = device_binary(binary, framework)
+        version = (minimum >> 16, (minimum >> 8) & 255, minimum & 255)
+        declared = meta.get("MinimumOSVersion", "")
+        need(isinstance(declared, str) and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}", declared)
+             and tuple(map(int, declared.split("."))) in (version, version[:2] if not version[2] else ()),
+             "Minimum OS metadata differs from the binary.")
+        if not framework:
+            app_minimum = minimum
+            need(not children or "@executable_path/Frameworks" in rpaths, "Missing app framework runpath.")
+        else:
+            need(minimum <= app_minimum, "Framework requires a newer iOS version than the app.")
+        check_claims(binary, {})
+        key = "@rpath/" + framework + "/" + name if framework else "main"
+        nodes[key] = loads
+        purpose = "DYLIB / no entitlements" if framework else "EXECUTE / application ID and team"
+        print("CODE /", base.relative_to(root), "/", bid, "/ arm64 iOS", declared, "/", purpose)
+        print("LINK /", key, "/ loads", ", ".join(loads) or "system only", "/ runpaths", ", ".join(rpaths) or "none")
+    todo, reached = ["main"], set()
+    while todo:
+        name = todo.pop()
+        need(name in nodes, "Unresolved embedded library dependency.")
+        if name not in reached:
+            reached.add(name)
+            todo.extend(nodes[name])
+    need(len(reached) == len(nodes), "Unreferenced embedded framework.")
+    return app
+
 
 def extract_simple(path,root,folder,exe):
     need(re.fullmatch(r"[A-Za-z0-9_ .+-]+",exe) and exe not in (".",".."),"Invalid executable name.")
@@ -191,11 +366,48 @@ def extract_simple(path,root,folder,exe):
         need(not plistlib.loads(old.stdout),"App already declares entitlements. Supply a properly signed IPA to preserve its capabilities.")
     return app
 
+def verify_framework_archive(path, app, frameworks, profile, ent, root):
+    """Verify the actual repacked product, including both code and resource seals."""
+    bid, folder, exe, embedded = validate_input(path)
+    need(embedded and folder == app.relative_to(root).as_posix(), "Signed app layout changed.")
+    code = {folder + "/" + exe}
+    code.update((fw / fw.stem).relative_to(root).as_posix() for fw in frameworks)
+    check = root / "verify"
+    with zipfile.ZipFile(path) as z:
+        for item in z.infolist():
+            is_code = item.filename in code
+            need((item.external_attr >> 16) & 0o777 == (0o755 if is_code else 0o644),
+                 "Unexpected file mode in signed archive.")
+            dest = check / item.filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(item) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out, BLOCK)
+            dest.chmod(0o755 if is_code else 0o644)
+    outer = check / folder
+    need((outer / "embedded.mobileprovision").read_bytes() == profile.read_bytes(),
+         "Signed profile differs from the selected profile.")
+    for fw in frameworks:
+        bundle = check / fw.relative_to(root)
+        need(not (bundle / "embedded.mobileprovision").exists(), "Unexpected framework profile.")
+        run(["/usr/bin/codesign", "--verify", "--strict", bundle], "Verify repacked " + fw.name)
+        check_claims(bundle / fw.stem, {})
+    run(["/usr/bin/codesign", "--verify", "--deep", "--strict", outer], "Verify repacked application")
+    check_claims(outer / exe, ent)
+    print("NESTED SIGN OK /", bid, "/", len(frameworks), "dynamic framework(s) / repacked IPA verified")
+
+
 def sign_and_zip(app,profile,identity,ent,root):
+    frameworks = sorted((app / "Frameworks").glob("*.framework"))
+    if identity != "-":
+        print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
+    for fw in frameworks:
+        run(["/usr/bin/codesign", "--force", "--sign", identity, "--timestamp=none", fw],
+            "Signing " + fw.name)
+        run(["/usr/bin/codesign", "--verify", "--strict", fw], "Signature verification for " + fw.name)
+        check_claims(fw / fw.stem, {})
     shutil.copyfile(profile,app/"embedded.mobileprovision")
     plist=root/"signing.plist"
     plist.write_bytes(plistlib.dumps(ent))
-    print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
     run(["/usr/bin/codesign","--force","--sign",identity,"--timestamp=none","--generate-entitlement-der",
          "--entitlements",plist,app],"Signing")
     # The workspace stays private. Preserve normal device bundle modes inside the IPA.
@@ -207,6 +419,8 @@ def sign_and_zip(app,profile,identity,ent,root):
     with zipfile.ZipFile(result,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
         for entry in sorted(app.rglob("*")):
             if entry.is_file(): z.write(entry,entry.relative_to(root))
+    if frameworks:
+        verify_framework_archive(result, app, frameworks, profile, ent, root)
     return result
 
 def guest_http(method,name,body=None,length=None):
@@ -811,7 +1025,14 @@ def target(args, root):
         need(isinstance(exe, str), "Invalid main executable.")
         if args.update:
             check_v2(local)
-        app = extract_simple(local, root, folder, exe)
+        with zipfile.ZipFile(local) as z:
+            bundles = framework_layout(z, folder)
+            if bundles or args.inventory:
+                need(not args.update and not (bundles and bid.casefold() == FILE_TEST.casefold()),
+                     "File Test updates cannot contain embedded frameworks.")
+                app = extract_framework_app(z, root, folder, exe, bundles)
+            else:
+                app = extract_simple(local, root, folder, exe)
     else:
         bid = SAMPLE
         app = None if args.check else make_sample(root)
@@ -859,7 +1080,8 @@ def run_auto(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
-    ap.add_argument("ipa", nargs="?", type=Path, help="path to a new, unsigned, standalone iOS app")
+    ap.add_argument("ipa", nargs="?", type=Path, help="path to an unsigned iOS app")
+    ap.add_argument("--inventory", action="store_true", help="inspect an unsigned arm64 IPA locally without credentials")
     ap.add_argument("--update", action="store_true", help="Pilot 3 File Test 1 -> 2 only, requires --offline")
     ap.add_argument("--inspect-file-test", action="store_true", help="Pilot 3 read-only File Test lookup")
     ap.add_argument("--connect", action="store_true", help="one-time account check and guest setup")
@@ -872,6 +1094,13 @@ def main():
     group.add_argument("--offline", action="store_true", help="only use the local profile cache")
     group.add_argument("--refresh", action="store_true", help="check Apple even when profiles are cached")
     a = ap.parse_args()
+    if a.inventory:
+        if not a.ipa or len(sys.argv) != 3:
+            ap.error("--inventory takes only an unsigned IPA")
+        with tempfile.TemporaryDirectory(prefix="henge-inventory-") as temp:
+            target(a, Path(temp))
+        print("INVENTORY OK / no provisioning, signing or installation.")
+        return 0
     if a.update and (not a.ipa or not a.offline or a.connect or a.sample or a.inspect_file_test):
         ap.error("--update requires --offline and the unsigned File Test v2 IPA")
     if a.inspect_file_test:
