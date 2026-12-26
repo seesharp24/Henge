@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Foreground pilot. No PIN flow, discovery, app inventory, uninstall or replacement.
+//! Foreground pilot. No PIN flow, discovery, app inventory or uninstall. Only File Test 1 -> 2 may upgrade.
 //! The iPad host supplies the existing pairing and a port confirmed by the JIT helper.
 #[cfg(not(test))]
 mod husk;
@@ -15,7 +15,7 @@ use idevice::{
 };
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, ffi::{CStr, c_char}, fs::File, io::{Read, Seek}, net::{IpAddr, Ipv4Addr},
-          path::Path, time::Duration};
+          time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 
 const DEVICE: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
@@ -126,10 +126,12 @@ fn validate_request(op:&str, bid:&str, own:&str, size:u64, path:&str, hash:&str)
         bid.eq_ignore_ascii_case("com.henge.app") || bid.eq_ignore_ascii_case("com.henge.app.JITHelper")) {
         return Err("Henge and its helper are protected");
     }
+    let archive = (1..=MAX_BYTES).contains(&size) && !path.is_empty() && alnum_id(bid) && hex_id(hash,64);
     match op {
         "probe" if bid.is_empty() && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
         "inspect-file-test-v1" if bid==file_test::ID && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
-        "install" if (1..=MAX_BYTES).contains(&size) && !path.is_empty() && alnum_id(bid) && hex_id(hash,64) => Ok(()),
+        "install" if archive => Ok(()),
+        "prepare-file-test-v1" | "upgrade-file-test-v1" if archive && bid == file_test::ID => Ok(()),
         _ => Err("Invalid operation or target"),
     }
 }
@@ -142,12 +144,17 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
         return Err("Invalid handoff parameters")
     }
     validate_request(j.op,j.bid,j.own,j.size,j.path,j.hash)?;
-    let input=if j.path.is_empty() {None} else {Some(package(j.path,j.bid,j.own,j.hash)?)};
+    let mut input=if j.path.is_empty() {None} else {Some(package(j.path,j.bid,j.own,j.hash)?)};
     if let Some(f)=&input {
         if f.metadata().map_err(|_|"Cannot stat approved file")?.len()!=j.size {
             return Err("IPA size differs from approval");
         }
     }
+    let candidate = match j.op {
+        "prepare-file-test-v1" | "upgrade-file-test-v1" =>
+            Some(file_test::candidate(input.as_mut().ok_or("Missing File Test IPA")?)?),
+        _ => None,
+    };
     step.set("pairing record");
     let mut record=RpPairingFile::from_bytes(j.data).map_err(|_| "Remote pairing file format unsupported")?;
     step.set("connect to JIT pairing service");
@@ -178,7 +185,14 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     let apps=inst.get_apps(None,Some(ids)).await.map_err(|_| "Installation Proxy lookup failed")?;
     if !apps.contains_key(j.own) {return Err("Lookup did not confirm this Henge app")}
     if j.op=="inspect-file-test-v1" {return file_test::inspect(&apps)}
-    if input.is_some() && apps.keys().any(|x|x.eq_ignore_ascii_case(j.bid)) {return Err("App already installed. Pilot will not update it")}
+    if let Some(ent) = &candidate {
+        file_test::check(&apps, ent, "1")?;
+        if j.op == "prepare-file-test-v1" {
+            return Ok("FILE TEST READY / build 1 to 2 / team and application ID match".into());
+        }
+    } else if input.is_some() && apps.keys().any(|x|x.eq_ignore_ascii_case(j.bid)) {
+        return Err("App already installed. Pilot will not update it");
+    }
     drop(apps);
     drop(inst);
     step.set("file transfer service");
@@ -192,18 +206,59 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     }
     let dst=format!("PublicStaging/Henge-{}.ipa",j.nonce);
     if afc.get_file_info(&dst).await.is_ok() {return Err("Staging name is already taken")}
-    let result:Check<()> = async {
+    let transaction = async {
         step.set("upload");
         stage(&mut afc,&dst,&mut file).await?;
-        step.set("installation");
-        let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
-        install.install(dst.clone(),None).await.map_err(|e|classify_install(&e.to_string()))?;
+        if let Some(ent) = &candidate {
+            step.set("pre-write lookup");
+            let mut verify=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot recheck File Test")?;
+            let current=verify.get_apps(None, Some(vec![file_test::ID.to_owned()])).await
+                .map_err(|_|"Cannot recheck target before update")?;
+            file_test::check(&current, ent, "1")?;
+            drop(current);
+            drop(verify);
+            let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
+            let mut opts=plist::Dictionary::new();
+            opts.insert("CFBundleIdentifier".into(),file_test::ID.into());
+            step.set("Upgrade (outcome unknown)");
+            install.upgrade(dst.clone(),Some(opts.into())).await.map_err(|e| {
+                let reason=classify_install(&e.to_string());
+                if reason.starts_with("iPadOS") {reason}
+                else {"Update outcome unknown. Inspect File Test before retrying"}
+            })?;
+        } else {
+            step.set("installation");
+            let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
+            install.install(dst.clone(),None).await.map_err(|e|classify_install(&e.to_string()))?;
+        }
         Ok(())
-    }.await;
+    };
+    let result = if candidate.is_some() {
+        timeout(Duration::from_secs(100), transaction).await
+            .unwrap_or(Err("Update timed out. Inspect File Test before retrying"))
+    } else {
+        transaction.await
+    };
     step.set("staging cleanup");
-    let _cleanup=timeout(Duration::from_secs(4),afc.remove(&dst)).await;
+    let removed=timeout(Duration::from_secs(4),afc.remove(&dst)).await;
     result?;
+    let clean = matches!(removed, Ok(Ok(_)));
     drop(afc);
+    if let Some(ent) = &candidate {
+        step.set("update verification (outcome unknown)");
+        for _ in 0..4 {
+            if let Ok(mut check)=Installer::connect_rsd(&mut adapter,&mut rsd).await {
+                if let Ok(apps)=check.get_apps(None,Some(vec![file_test::ID.to_owned()])).await {
+                    if file_test::check(&apps, ent, "2").is_ok() {
+                        let suffix = if clean {""} else {" / staging cleanup unconfirmed"};
+                        return Ok(format!("UPDATE VERIFIED / File Test build 1 to 2 / check taps on iPad{suffix}"));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        return Err("Update outcome unknown. Build 2 and identity not confirmed. Inspect File Test before retrying");
+    }
     step.set("verify installed bundle");
     for _ in 0..4 {
         let mut check=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Install returned success. Verification service unavailable")?;
@@ -227,8 +282,8 @@ pub unsafe extern "C" fn henge_pilot_run(bytes:*const u8, len:usize, port:u16,
         let decode=|p|unsafe{CStr::from_ptr(p)}.to_str().map_err(|_| "Invalid UTF-8 in request");
         let job=Job{op:decode(op)?,size,data:unsafe{std::slice::from_raw_parts(bytes,len)},port,own:decode(host)?,
                     path:decode(path)?,bid:decode(bid)?,hash:decode(hash)?,nonce:decode(nonce)?};
-        let deadline=if job.path.is_empty(){40}else{160};
-        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Cannot start Pilot 2 runtime")?;
+        let deadline=if job.path.is_empty() || job.op=="prepare-file-test-v1" {40}else{160};
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Cannot start Pilot 3 runtime")?;
         let step=Cell::new("preflight");
         let local=tokio::task::LocalSet::new();
         // The combined pairing, RSD and AFC future is large. Pin it on the heap
@@ -283,9 +338,28 @@ mod tests {
         assert!(check(file_test::ID).is_ok());
         assert!(check("com.example.other").is_err());
         assert!(validate_request("inspect-file-test-v1",file_test::ID,host,1,"ipa","").is_err());
+        for op in ["upgrade-file-test-v1","prepare-file-test-v1"] {
+            for target in [host,"com.henge.app.RESIGNED.JITHelper","com.apple.app","com.example.other"] {
+                assert!(validate_request(op,target,host,1,"ipa",&"a".repeat(64)).is_err());
+            }
+            assert!(validate_request(op,file_test::ID,host,1,"ipa",&"a".repeat(64)).is_ok());
+        }
         for target in [host,"com.henge.app.RESIGNED.JITHelper","com.Henge.app","com.henge.app.JITHelper"] {
             assert!(validate_request("install",target,host,1,"ipa",&"a".repeat(64)).is_err());
         }
+    }
+
+    // Optional local integration with an ad-hoc signed synthetic File Test.
+    // This opens only the supplied archive and never starts any device service.
+    #[test]
+    #[ignore = "requires a synthetic signed archive"]
+    fn offline_v2_archive() {
+        let path=std::env::var("HENGE_TEST_FILE_TEST_V2").expect("Provide a synthetic signed fixture");
+        let expected=format!("{:x}",Sha256::digest(std::fs::read(&path).unwrap()));
+        let mut file=package(&path,file_test::ID,"com.henge.app",&expected).unwrap();
+        assert!(file_test::candidate(&mut file).is_ok());
+        assert_eq!(file.stream_position().unwrap(),0);
+        assert!(package(&path,file_test::ID,"com.henge.app",&"0".repeat(64)).is_err());
     }
 
     #[test] fn gate() {

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Henge 241 automatic development provisioning for the Pilot 2 guest.
+"""Henge 241 automatic development provisioning for the Henge guest.
 
+  python3 -I henge-auto-241.py --inspect-file-test  # Pilot 3 read-only lookup
+  python3 -I henge-auto-241.py --update --offline ~/HengeFileTest241-v2.ipa
   python3 -I henge-auto-241.py --connect    # verify Apple access, save local settings
   python3 -I henge-auto-241.py --check      # read-only plan for a new test app
   python3 -I henge-auto-241.py --sample     # compile, provision, sign and ask Henge to install
@@ -17,7 +19,8 @@ The full install command first checks local profiles, then Apple. It prompts
 before creating an explicit bundle ID or iOS development profile. No certificate,
 device registration, existing identifier or profile is modified or deleted.
 The iPad confirmation is separate. Cancelling it leaves any new Apple records.
-This client uses Pilot 2's original install transport. New apps only, 64 MiB max.
+Default installs use Pilot 2's new-app transport. Pilot 3 upgrades require both
+--update and --offline, and only accept File Test build 1 to 2. 64 MiB max.
 """
 import argparse, base64, binascii, datetime, fcntl, getpass, hashlib, http.client
 import json, os, plistlib, re, secrets, shutil, ssl, stat, subprocess as sp, sys
@@ -223,7 +226,30 @@ def digest_file(path):
         for part in iter(lambda:f.read(BLOCK),b""): h.update(part)
     return h.hexdigest()
 
-def send(path=None, *, inspect=False):
+def check_v2(path):
+    bid, folder, exe, _ = validate_input(path)
+    need(bid == FILE_TEST and folder == "Payload/FileTest.app" and exe == "FileTest",
+         "Updates are limited to the original File Test app.")
+    with zipfile.ZipFile(path) as z:
+        meta = plistlib.loads(z.read(folder + "/Info.plist"))
+        need(meta.get("CFBundleVersion") == "2" and meta.get("CFBundleShortVersionString") == "1.1",
+             "Only File Test version 1.1 build 2 can replace build 1.")
+        asset = z.getinfo(folder + "/Transfer sample.bin")
+        need(asset.file_size == 2 * 1024 * 1024 + 37, "Unexpected File Test payload.")
+        return hashlib.sha256(z.read(asset)).hexdigest()[:12]
+
+
+def send_update(path):
+    print("File Test update / compare the new resource on launch /", check_v2(path), flush=True)
+    if send(path, phase="prepare"):
+        return 1
+    try:
+        return send(path, phase="upgrade")
+    except (OSError, http.client.HTTPException) as exc:
+        raise ValueError("Update connection lost. Inspect File Test before retrying.") from exc
+
+
+def send(path=None, *, inspect=False, phase=None):
     token=secrets.token_hex(16)
     ipa="HengeInstall-"+token+".ipa"
     reply="HengeInstall-"+token+".reply"
@@ -239,7 +265,13 @@ def send(path=None, *, inspect=False):
         need(hasprofile,"Signed IPA missing its profile.")
         sha=digest_file(path)
         n=path.stat().st_size
-        print(f"New install / {bid} / {n} bytes / SHA-256 prefix {sha[:16]}",flush=True)
+        label = "New install"
+        if phase:
+            need(bid == FILE_TEST and phase in ("prepare", "upgrade"), "Invalid update target or phase.")
+            op = phase + "-file-test-v1"
+            expected = "OK FILE TEST READY / " if phase == "prepare" else "OK UPDATE VERIFIED / "
+            label = "Check only" if phase == "prepare" else "Update 1 -> 2"
+        print(f"{label} / {bid} / {n} bytes / SHA-256 prefix {sha[:16]}",flush=True)
     need(guest_http("HEAD",REQUEST)[0]==404,"A request is pending. Wait or remove only a stale HengeInstall.request from Shared.")
     req=json.dumps({"id":token,"op":op,"bundle":bid,"size":n,"digest":sha}).encode()
     posted=False
@@ -254,9 +286,14 @@ def send(path=None, *, inspect=False):
         while time.monotonic()-start<270:
             time.sleep(1)
             code,raw=guest_http("GET",reply)
-            if code==404 and not previous and time.monotonic()-start<38:continue
+            grace = 8 if inspect or phase == "prepare" else 38
+            if code==404 and not previous and time.monotonic()-start<grace:continue
+            if phase == "prepare" and code==404:
+                raise ValueError("File Test updates need Pilot 3. No update was requested.")
             if inspect and code==404:
                 raise ValueError("File Test inspection needs a running Pilot 3 host. No installation requested.")
+            if phase == "upgrade" and code != 200:
+                raise ValueError("Update outcome unknown. Inspect File Test before retrying.")
             need(code==200,"No response. Check that the pilot Henge build is running and its dialogs are closed.")
             text=raw.decode("utf-8",errors="replace").strip()
             need(text.isprintable(),"Invalid control response.")
@@ -772,6 +809,8 @@ def target(args, root):
         need(bid.lower() not in ("com.henge.app", PROBE.lower()) and not bid.lower().startswith("com.apple."),
              "Choose a separate ID for a new app. Existing Henge, Henge Probe and Apple app IDs are excluded.")
         need(isinstance(exe, str), "Invalid main executable.")
+        if args.update:
+            check_v2(local)
         app = extract_simple(local, root, folder, exe)
     else:
         bid = SAMPLE
@@ -806,17 +845,22 @@ def run_auto(args):
         ent = signing_entitlements(p, cfg, bid)
         path = sign_and_zip(app, profile, cfg["identity"], ent, root)
         need(validate_input(path)[0] == bid, "Bundle ID changed during signing.")
+        if args.update:
+            claims = run(["/usr/bin/codesign", "-d", "--entitlements", ":-", app], "Verify signed identity")
+            need(plistlib.loads(claims) == ent, "Signed File Test claims differ from the matched profile.")
+            check_v2(path)
         print("SIGN OK / verified the signed app.", flush=True)
         if args.sign_only:
             print("SIGN TEST OK / temporary signed IPA discarded. No install requested.")
             return 0
-        return send(path)
+        return send_update(path) if args.update else send(path)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("ipa", nargs="?", type=Path, help="path to a new, unsigned, standalone iOS app")
+    ap.add_argument("--update", action="store_true", help="Pilot 3 File Test 1 -> 2 only, requires --offline")
     ap.add_argument("--inspect-file-test", action="store_true", help="Pilot 3 read-only File Test lookup")
     ap.add_argument("--connect", action="store_true", help="one-time account check and guest setup")
     ap.add_argument("--key", type=Path, help="guest-local AuthKey_ID.p8 (default one in Downloads)")
@@ -828,6 +872,8 @@ def main():
     group.add_argument("--offline", action="store_true", help="only use the local profile cache")
     group.add_argument("--refresh", action="store_true", help="check Apple even when profiles are cached")
     a = ap.parse_args()
+    if a.update and (not a.ipa or not a.offline or a.connect or a.sample or a.inspect_file_test):
+        ap.error("--update requires --offline and the unsigned File Test v2 IPA")
     if a.inspect_file_test:
         if len(sys.argv) != 2:
             ap.error("--inspect-file-test takes no other arguments")

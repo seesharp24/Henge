@@ -4,6 +4,9 @@ import io
 import json
 from pathlib import Path
 import runpy
+import tempfile
+import plistlib
+import zipfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -48,6 +51,74 @@ class Transport(unittest.TestCase):
                 self.invoke()
         self.reply = "STOP Cancelled in Henge"
         self.assertEqual(self.invoke(), 1)
+
+
+class Update(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.ipa = Path(folder.name) / "test.ipa"
+        self.operations = []
+        self.replies = ["OK FILE TEST READY / match", "OK UPDATE VERIFIED / build 1 to 2"]
+        self.fixture()
+
+    def fixture(self, bid=cli["FILE_TEST"], version="2"):
+        meta = dict(CFBundleIdentifier=bid, CFBundleExecutable="FileTest", CFBundlePackageType="APPL",
+                    CFBundleVersion=version, CFBundleShortVersionString="1.1")
+        with zipfile.ZipFile(self.ipa, "w") as z:
+            root = "Payload/FileTest.app/"
+            z.writestr(root+"Info.plist", plistlib.dumps(meta))
+            z.writestr(root+"Transfer sample.bin", b"x" * 2097189)
+            z.writestr(root+"embedded.mobileprovision", b"synthetic")
+
+    def http(self, method, name, body=None, length=None):
+        if method == "PUT":
+            if name == cli["REQUEST"]:
+                self.operations.append(json.loads(body))
+            return 201, b""
+        if method == "GET" and name.endswith(".reply"):
+            return 200, (self.replies.pop(0) + " / VM running, JIT live").encode()
+        return 404, b""
+
+    def send(self):
+        with patch.dict(cli, guest_http=self.http), patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()):
+            return cli["send_update"](self.ipa)
+
+    def test_success(self):
+        self.assertEqual(self.send(), 0)
+        a,b = self.operations
+        self.assertEqual([a["op"], b["op"]], ["prepare-file-test-v1", "upgrade-file-test-v1"])
+        self.assertNotEqual(a["id"], b["id"])
+        for k in ["bundle", "size", "digest"]:
+            self.assertEqual(a[k], b[k])
+
+    def test_cancellation(self):
+        self.replies[0] = "STOP Cancelled"
+        self.assertEqual(self.send(), 1)
+        self.assertEqual(len(self.operations), 1)
+
+    def test_no_install_fallback(self):
+        self.replies[1] = "OK INSTALL VERIFIED"
+        with self.assertRaises(ValueError):
+            self.send()
+        self.assertEqual(len(self.operations), 2)
+
+    def test_mismatch(self):
+        for bid in ["com.henge.app", "com.henge.app.JITHelper", "com.example.other"]:
+            self.fixture(bid=bid)
+            with self.assertRaises(ValueError):
+                self.send()
+        for v in ["0", "1", "02", 2, "2.0", "3"]:
+            self.fixture(version=v)
+            with self.assertRaises(ValueError):
+                self.send()
+        self.assertFalse(self.operations)
+
+    def test_no_online_provisioning(self):
+        with patch.object(sys, "argv", ["auto","--update",str(self.ipa)]), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exit:
+                cli["main"]()
+            self.assertEqual(exit.exception.code, 2)
 
 
 if __name__ == "__main__":

@@ -30,4 +30,4 @@ IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --locked --release --lib --target aa
 lib="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libhenge_pilot.a"
 test -s "$lib"
 cp "$lib" "$ios/deps/lib/libhenge_pilot.a"
-echo 'Henge Install Pilot 2 / device library built'
+echo 'Henge Install Pilot 3 / device library built'
