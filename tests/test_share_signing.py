@@ -87,7 +87,8 @@ class Share(unittest.TestCase):
                 z.writestr("Payload/ShareTest.app/" + key, data)
         root = Path(tempfile.mkdtemp(dir=self.root))
         with patch.dict(cli, check_claims=lambda *a: None), contextlib.redirect_stdout(io.StringIO()):
-            return cli["target"](self.args, root)[1]
+            _, app, self.layout = cli["target"](self.args, root)
+            return app
 
     def test_bad_child(self):
         for field, value in [("CFBundleIdentifier", APP + ".Unexpected"), ("CFBundleVersion", "2"),
@@ -116,7 +117,8 @@ class Share(unittest.TestCase):
         for share in [None, (self.profile, claims(CHILD)), (self.child, claims(APP)),
                       (self.child, {**claims(CHILD), TEAM: "OTHER"})]:
             with self.assertRaises(ValueError):
-                cli["sign_and_zip"](app, self.profile, "-", claims(APP), app.parents[1], share)
+                cli["sign_and_zip"](app, self.profile, "-", claims(APP), app.parents[1], self.layout,
+                                    {CHILD: share} if share else {})
 
     def test_signing_order(self):
         app = self.load(synthetic())
@@ -128,7 +130,7 @@ class Share(unittest.TestCase):
             return b""
 
         with patch.dict(cli, run=record, check_claims=lambda *a: None), contextlib.redirect_stdout(io.StringIO()):
-            archive = cli["sign_and_zip"](app, self.profile, "-", claims(APP), app.parents[1], self.share)
+            archive = cli["sign_and_zip"](app, self.profile, "-", claims(APP), app.parents[1], self.layout, {CHILD: self.share})
         self.assertEqual(calls, ["HengeTextKit.framework", "HengeShare.appex", "ShareTest.app"])
         with zipfile.ZipFile(archive) as z:
             paths = [n for n in z.namelist() if n.endswith("embedded.mobileprovision")]
@@ -143,8 +145,8 @@ class Share(unittest.TestCase):
         if cases:
             self.args.update = True
             self.args.from_build = "1"
-        _, app = cli["target"](self.args, self.root)
-        signed = cli["sign_and_zip"](app, self.profile, "-", claims(APP), self.root, self.share)
+        _, app, layout = cli["target"](self.args, self.root)
+        signed = cli["sign_and_zip"](app, self.profile, "-", claims(APP), self.root, layout, {CHILD: self.share})
         if cases:
             self.assertEqual(cli["update_build"](signed, "1"), "2")
             export_update_cases(signed, Path(cases))
@@ -187,7 +189,7 @@ class Provision(unittest.TestCase):
 
     def resolve(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            return cli["resolve_share"]({"device":"fake"}, self.args)
+            return cli["resolve_share"]({"device":"fake"}, self.args, [APP,CHILD])
 
     def test_partial_creation(self):
         self.fail = True

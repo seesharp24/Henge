@@ -61,7 +61,8 @@ class Framework(unittest.TestCase):
             for name, data in self.files.items():
                 z.writestr("Payload/Test.app/" + name, data)
         with patch.dict(cli, check_claims=lambda *a: None), contextlib.redirect_stdout(io.StringIO()):
-            return cli["target"](self.args, Path(tempfile.mkdtemp(dir=self.root)))[1]
+            _, app, self.layout = cli["target"](self.args, Path(tempfile.mkdtemp(dir=self.root)))
+            return app
 
     def test_code_modes_and_old_seals(self):
         self.files[FW+"_CodeSignature/CodeResources"] = b"old"
@@ -147,7 +148,7 @@ class Framework(unittest.TestCase):
             return b""
 
         with patch.dict(cli, run=record, check_claims=lambda *a: None), contextlib.redirect_stdout(io.StringIO()):
-            path = cli["sign_and_zip"](app, profile, "-", {}, app.parents[1])
+            path = cli["sign_and_zip"](app, profile, "-", {}, app.parents[1], self.layout, {})
         self.assertEqual([cmd[-1] for cmd in calls], [app / FW, app])
         self.assertNotIn("--entitlements", calls[0])
         self.assertIn("--entitlements", calls[1])
@@ -160,11 +161,11 @@ class Framework(unittest.TestCase):
     def test_native_sign_and_verify(self):
         self.args.ipa = Path(os.environ["HENGE_FRAMEWORK_FIXTURE"])
         root = self.root
-        bid, app = cli["target"](self.args, root)
+        bid, app, layout = cli["target"](self.args, root)
         profile = root / "dummy"
         profile.write_bytes(b"synthetic")
         ent = {"com.apple.developer.team-identifier":"SYNTHETIC","application-identifier":"TESTPREFIX."+bid}
-        archive = cli["sign_and_zip"](app, profile, "-", ent, root)
+        archive = cli["sign_and_zip"](app, profile, "-", ent, root, layout, {})
         with zipfile.ZipFile(archive) as z:
             self.assertIsNone(z.testzip())
         resource = next((root / "verify").rglob("Beacon.txt"))
