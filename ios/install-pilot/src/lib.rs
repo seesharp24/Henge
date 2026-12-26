@@ -5,6 +5,7 @@
 mod husk;
 #[cfg(not(test))]
 mod peer;
+mod file_test;
 
 use idevice::{
     RsdService, afc::{AfcClient, opcode::AfcFopenMode},
@@ -119,14 +120,34 @@ fn classify_install(reason:&str)->&'static str {
     else { "Installation Proxy failed. Check the iPad before retrying" }
 }
 
-struct Job<'a> {
-    data:&'a [u8], port:u16, own:&'a str, path:&'a str, bid:&'a str, hash:&'a str, nonce:&'a str,
+fn validate_request(op:&str, bid:&str, own:&str, size:u64, path:&str, hash:&str) -> Check<()> {
+    if !bid.is_empty() && (bid.eq_ignore_ascii_case(own) ||
+        bid.eq_ignore_ascii_case(&format!("{own}.JITHelper")) ||
+        bid.eq_ignore_ascii_case("com.henge.app") || bid.eq_ignore_ascii_case("com.henge.app.JITHelper")) {
+        return Err("Henge and its helper are protected");
+    }
+    match op {
+        "probe" if bid.is_empty() && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
+        "inspect-file-test-v1" if bid==file_test::ID && size==0 && path.is_empty() && hash.is_empty() => Ok(()),
+        "install" if (1..=MAX_BYTES).contains(&size) && !path.is_empty() && alnum_id(bid) && hex_id(hash,64) => Ok(()),
+        _ => Err("Invalid operation or target"),
+    }
 }
-async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<&'static str> {
+
+struct Job<'a> {
+    op:&'a str, size:u64, data:&'a [u8], port:u16, own:&'a str, path:&'a str, bid:&'a str, hash:&'a str, nonce:&'a str,
+}
+async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     if !(1..=65536).contains(&j.data.len()) || j.port==0 || !alnum_id(j.own) || !hex_id(j.nonce,32) {
         return Err("Invalid handoff parameters")
     }
+    validate_request(j.op,j.bid,j.own,j.size,j.path,j.hash)?;
     let input=if j.path.is_empty() {None} else {Some(package(j.path,j.bid,j.own,j.hash)?)};
+    if let Some(f)=&input {
+        if f.metadata().map_err(|_|"Cannot stat approved file")?.len()!=j.size {
+            return Err("IPA size differs from approval");
+        }
+    }
     step.set("pairing record");
     let mut record=RpPairingFile::from_bytes(j.data).map_err(|_| "Remote pairing file format unsupported")?;
     step.set("connect to JIT pairing service");
@@ -153,9 +174,10 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<&'static str> {
     let mut inst=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Paired but Installation Proxy is unavailable")?;
     step.set("Henge lookup");
     let mut ids=vec![j.own.to_owned()];
-    if input.is_some(){ids.push(j.bid.to_owned())}
+    if !j.bid.is_empty(){ids.push(j.bid.to_owned())}
     let apps=inst.get_apps(None,Some(ids)).await.map_err(|_| "Installation Proxy lookup failed")?;
     if !apps.contains_key(j.own) {return Err("Lookup did not confirm this Henge app")}
+    if j.op=="inspect-file-test-v1" {return file_test::inspect(&apps)}
     if input.is_some() && apps.keys().any(|x|x.eq_ignore_ascii_case(j.bid)) {return Err("App already installed. Pilot will not update it")}
     drop(apps);
     drop(inst);
@@ -163,7 +185,7 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<&'static str> {
     let mut afc=AfcClient::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Lookup passed but AFC is unavailable")?;
     let storage=afc.get_device_info_raw().await.map_err(|_| "AFC is open but metadata query failed")?;
     if storage.is_empty() {return Err("AFC returned no metadata")}
-    let Some(mut file)=input else {return Ok("PROBE VERIFIED / pairing, Henge lookup and AFC read passed")};
+    let Some(mut file)=input else {return Ok("PROBE VERIFIED / pairing, Henge lookup and AFC read passed".into())};
     step.set("staging");
     if afc.get_file_info("PublicStaging").await.is_err() {
         afc.mk_dir("PublicStaging").await.map_err(|_| "AFC cannot create PublicStaging")?;
@@ -187,7 +209,7 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<&'static str> {
         let mut check=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Install returned success. Verification service unavailable")?;
         let ids=vec![j.bid.to_owned()];
         let installed=check.get_apps(None,Some(ids)).await.map_err(|_| "Install returned success. Verification lookup failed")?;
-        if installed.contains_key(j.bid) {return Ok("INSTALL VERIFIED / iPadOS confirmed the new bundle ID")}
+        if installed.contains_key(j.bid) {return Ok("INSTALL VERIFIED / iPadOS confirmed the new bundle ID".into())}
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     Err("Install returned success but a new lookup did not confirm the app")
@@ -197,13 +219,13 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<&'static str> {
 // Report only fixed status messages. The pairing and the device's app records never leave iOS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn henge_pilot_run(bytes:*const u8, len:usize, port:u16,
-    host:*const c_char, path:*const c_char, bid:*const c_char, hash:*const c_char, nonce:*const c_char,
+    host:*const c_char, op:*const c_char, size:u64, path:*const c_char, bid:*const c_char, hash:*const c_char, nonce:*const c_char,
     out:*mut c_char, cap:usize) -> i32 {
     if bytes.is_null() || out.is_null() || cap<2 || len==0 || len>65536 ||
-        [host,path,bid,hash,nonce].iter().any(|v| v.is_null()) {return -1}
+        [host,op,path,bid,hash,nonce].iter().any(|v| v.is_null()) {return -1}
     let result=std::panic::catch_unwind(|| -> Check<String> {
         let decode=|p|unsafe{CStr::from_ptr(p)}.to_str().map_err(|_| "Invalid UTF-8 in request");
-        let job=Job{data:unsafe{std::slice::from_raw_parts(bytes,len)},port,own:decode(host)?,
+        let job=Job{op:decode(op)?,size,data:unsafe{std::slice::from_raw_parts(bytes,len)},port,own:decode(host)?,
                     path:decode(path)?,bid:decode(bid)?,hash:decode(hash)?,nonce:decode(nonce)?};
         let deadline=if job.path.is_empty(){40}else{160};
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Cannot start Pilot 2 runtime")?;
@@ -217,7 +239,7 @@ pub unsafe extern "C" fn henge_pilot_run(bytes:*const u8, len:usize, port:u16,
             timeout(Duration::from_secs(deadline),operation).await
         });
         match result {
-            Ok(r)=>r.map(str::to_string),
+            Ok(r)=>r,
             Err(_)=>Ok(format!("TIMEOUT during {}. Check device before retrying",step.get())),
         }
     }).unwrap_or(Err("Installer worker stopped safely"));
@@ -245,7 +267,7 @@ mod tests {
                 let record=[0u8;1];
                 let mut reply=[0 as c_char;512];
                 let rc=unsafe { henge_pilot_run(record.as_ptr(),record.len(),0,
-                    c"com.henge.app".as_ptr(),path.as_ptr(),c"com.example.sample".as_ptr(),
+                    c"com.henge.app".as_ptr(),c"probe".as_ptr(),0,path.as_ptr(),c"com.example.sample".as_ptr(),
                     c"".as_ptr(),c"0123456789abcdef0123456789abcdef".as_ptr(),
                     reply.as_mut_ptr(),reply.len()) };
                 assert_eq!(rc,1);
@@ -253,6 +275,17 @@ mod tests {
             }
         }).expect("start pilot test thread");
         t.join().expect("poll and tear down pilot worker");
+    }
+
+    #[test] fn operation_scope() {
+        let host="com.henge.app.resigned";
+        let check=|bid| validate_request("inspect-file-test-v1",bid,host,0,"","");
+        assert!(check(file_test::ID).is_ok());
+        assert!(check("com.example.other").is_err());
+        assert!(validate_request("inspect-file-test-v1",file_test::ID,host,1,"ipa","").is_err());
+        for target in [host,"com.henge.app.RESIGNED.JITHelper","com.Henge.app","com.henge.app.JITHelper"] {
+            assert!(validate_request("install",target,host,1,"ipa",&"a".repeat(64)).is_err());
+        }
     }
 
     #[test] fn gate() {

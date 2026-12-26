@@ -36,7 +36,7 @@ private enum InstallPilotThread {
 @MainActor final class InstallPilot: ObservableObject {
     static let shared = InstallPilot()
     static var verifiedPort: UInt16?
-    static let marker = "Henge Install Pilot 2"
+    static let marker = "Henge Install Pilot 3"
     @Published var pending: Request?
     @Published private(set) var running = false
     private var offeredAt: TimeInterval = 0
@@ -48,16 +48,22 @@ private enum InstallPilotThread {
         let digest: String
         let size: Int
         var probe: Bool { op == "probe" }
+        var inspection: Bool { op == "inspect-file-test-v1" }
+        var hasArchive: Bool { !probe && !inspection }
         var valid: Bool {
             let hex = CharacterSet(charactersIn: "0123456789abcdef")
             guard id.utf8.count == 32 && id.unicodeScalars.allSatisfy({ hex.contains($0) }) else { return false }
             if probe { return bundle.isEmpty && digest.isEmpty && size == 0 }
+            if inspection { return bundle == "com.seesharp24.HengeFileTest241" && size == 0 && digest.isEmpty }
             let legal = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
             return op == "install" && (1...67108864).contains(size) &&
                 digest.utf8.count == 64 && digest.unicodeScalars.allSatisfy({ hex.contains($0) }) &&
                 (3...180).contains(bundle.utf8.count) && bundle.unicodeScalars.allSatisfy({ legal.contains($0) })
         }
         var prompt: String {
+            if inspection {
+                return "Check the installed File Test build and signing fields on this iPad? Only a summary returns to the Mac. No app will be changed."
+            }
             if probe {
                 return "Use this iPad’s existing Henge pairing to look up Henge and check the file transfer service? No app will be installed."
             }
@@ -115,11 +121,11 @@ private enum InstallPilotThread {
         }
         running = true
         HengeLog.log("install", Self.marker + " started " + r.op)
-        r.reply("WAIT Starting the Henge Install Pilot 2 worker")
+        r.reply("WAIT Starting the Henge Install Pilot 3 worker")
         Task { @MainActor in
             defer { running = false }
             let result = await InstallPilotThread.run { bytes in
-                let stack = "Pilot 2 worker \(bytes / 1024) KiB"
+                let stack = "Pilot 3 worker \(bytes / 1024) KiB"
                 r.reply("WAIT \(stack) / checking local WireGuard, pairing and services")
                 return Self.worker(r, port: port, own: own) + " / " + stack
             }
@@ -133,11 +139,11 @@ private enum InstallPilotThread {
     nonisolated private static func worker(_ r: Request, port: UInt16, own: String) -> String {
         let fm = FileManager.default
         let privateURL = fm.temporaryDirectory.appendingPathComponent("pilot-" + UUID().uuidString + ".ipa")
-        if !r.probe {
+        if r.hasArchive {
             do { try fm.moveItem(at: r.input, to: privateURL) }
             catch { return "STOP Could not take the staged IPA from Shared" }
         }
-        defer { if !r.probe { try? fm.removeItem(at: privateURL) } }
+        defer { if r.hasArchive { try? fm.removeItem(at: privateURL) } }
         guard let data = try? JITPairingFileStore.data(), !data.isEmpty, data.count <= 65536 else {
             return "STOP Built-in JIT pairing record unavailable"
         }
@@ -147,10 +153,10 @@ private enum InstallPilotThread {
             return "STOP Henge needs its own WireGuard Loopback endpoint. Close SideStore and check WireGuard. " + String(cString: session.note)
         }
         var reply = [CChar](repeating: 0, count: 512)
-        let path = r.probe ? "" : privateURL.path
+        let path = r.hasArchive ? privateURL.path : ""
         let rc: Int32 = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int32 in
             henge_pilot_run(raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
-                port, own, path, r.bundle, r.digest, r.id, &reply, 512)
+                port, own, r.op, UInt64(r.size), path, r.bundle, r.digest, r.id, &reply, 512)
         }
         let message = String(cString: reply)
         return (rc == 0 ? "OK " : "STOP ") + (message.isEmpty ? "Pilot worker failed" : message) + " / internal EMProxy"
@@ -172,9 +178,9 @@ private enum InstallPilotThread {
             }
             .onDisappear { if let request = pilot.pending { pilot.cancel(request) } }
             .alert(item: $pilot.pending) { request in
-                Alert(title: Text(request.probe ? "Check iPad connection · Pilot 2" : "Install on this iPad · Pilot 2"),
+                Alert(title: Text(request.inspection ? "Inspect File Test · Pilot 3" : (request.probe ? "Check iPad connection · Pilot 3" : "Install on this iPad · Pilot 3")),
                       message: Text(request.prompt),
-                      primaryButton: .default(Text(request.probe ? "Check" : "Install")) { pilot.start(request) },
+                      primaryButton: .default(Text(request.hasArchive ? "Install" : "Check")) { pilot.start(request) },
                       secondaryButton: .cancel { pilot.cancel(request) })
             }
     }

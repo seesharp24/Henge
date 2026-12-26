@@ -29,6 +29,7 @@ STATE = HOME / ".henge-provision-241"
 SETTINGS = STATE / "settings.json"
 SHARED = HOME / "Henge"
 PROBE = "com.seesharp24.HengeProbe241"
+FILE_TEST = "com.seesharp24.HengeFileTest241"
 SAMPLE = "com.seesharp24.HengeAuto241"
 HOST = "api.appstoreconnect.apple.com"
 DEV = "IOS_APP_DEVELOPMENT"
@@ -222,11 +223,17 @@ def digest_file(path):
         for part in iter(lambda:f.read(BLOCK),b""): h.update(part)
     return h.hexdigest()
 
-def send(path=None):
+def send(path=None, *, inspect=False):
     token=secrets.token_hex(16)
     ipa="HengeInstall-"+token+".ipa"
     reply="HengeInstall-"+token+".reply"
     bid,sha,n="","",0
+    op = "install" if path else "probe"
+    expected = "OK INSTALL VERIFIED" if path else "OK PROBE VERIFIED"
+    if inspect:
+        need(path is None, "Inspection takes no archive.")
+        bid, op, expected = FILE_TEST, "inspect-file-test-v1", "OK FILE TEST LOOKUP / "
+        print("Inspect File Test / requires Pilot 3 / no installation", flush=True)
     if path:
         bid,_,_,hasprofile=validate_input(path)
         need(hasprofile,"Signed IPA missing its profile.")
@@ -234,7 +241,7 @@ def send(path=None):
         n=path.stat().st_size
         print(f"New install / {bid} / {n} bytes / SHA-256 prefix {sha[:16]}",flush=True)
     need(guest_http("HEAD",REQUEST)[0]==404,"A request is pending. Wait or remove only a stale HengeInstall.request from Shared.")
-    req=json.dumps({"id":token,"op":"install" if path else "probe","bundle":bid,"size":n,"digest":sha}).encode()
+    req=json.dumps({"id":token,"op":op,"bundle":bid,"size":n,"digest":sha}).encode()
     posted=False
     try:
         if path:
@@ -248,6 +255,8 @@ def send(path=None):
             time.sleep(1)
             code,raw=guest_http("GET",reply)
             if code==404 and not previous and time.monotonic()-start<38:continue
+            if inspect and code==404:
+                raise ValueError("File Test inspection needs a running Pilot 3 host. No installation requested.")
             need(code==200,"No response. Check that the pilot Henge build is running and its dialogs are closed.")
             text=raw.decode("utf-8",errors="replace").strip()
             need(text.isprintable(),"Invalid control response.")
@@ -255,7 +264,6 @@ def send(path=None):
             previous=text
             if text.startswith("STOP "):return 1
             if text.startswith("OK "):
-                expected="OK INSTALL VERIFIED" if path else "OK PROBE VERIFIED"
                 need(text.startswith(expected) and "VM running, JIT live" in text, "Check the app and VM before retrying.")
                 print("GUEST ALIVE / Terminal received the result after the endpoint closed.")
                 return 0
@@ -809,6 +817,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("ipa", nargs="?", type=Path, help="path to a new, unsigned, standalone iOS app")
+    ap.add_argument("--inspect-file-test", action="store_true", help="Pilot 3 read-only File Test lookup")
     ap.add_argument("--connect", action="store_true", help="one-time account check and guest setup")
     ap.add_argument("--key", type=Path, help="guest-local AuthKey_ID.p8 (default one in Downloads)")
     ap.add_argument("--seed", type=Path, help="setup profile (default ~/Henge/HengeProbe.mobileprovision)")
@@ -819,6 +828,10 @@ def main():
     group.add_argument("--offline", action="store_true", help="only use the local profile cache")
     group.add_argument("--refresh", action="store_true", help="check Apple even when profiles are cached")
     a = ap.parse_args()
+    if a.inspect_file_test:
+        if len(sys.argv) != 2:
+            ap.error("--inspect-file-test takes no other arguments")
+        return send(inspect=True)
     if a.connect:
         if any((a.ipa, a.check, a.sample, a.offline, a.refresh, a.sign_only)):
             ap.error("--connect takes only --key and --seed")
