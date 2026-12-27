@@ -18,6 +18,12 @@ python3 -I -B tools/henge-update-241.py --update --from-build "$OLD" "$IPA"
 
 The second command repeats local verification automatically. Keep Henge in front with the guest running, JIT live, WireGuard active and SideStore closed. Never use Henge to replace itself.
 
+**Optional automatic checks.** Tap with four fingers to reveal the controls, then tap the shield for **Auto-Approve Checks**. On narrow screens, use the session menu. A red background means automatic approval is on. Tap again to turn it off. It starts off each session and cannot be enabled from the guest.
+
+While enabled, requests from the guest can check the connection, look up an app's build and signing summary, and check an update without prompting. These checks leave installed apps and their data alone. Preflight still receives and removes a temporary IPA copy. The checks continue to run in full. **Install and Update always require a tap.** Compare the details with Terminal before approving either one.
+
+With automatic checks off, the normal sequence is
+
 1. Confirm the existing read-only app inspection. Before any IPA transfer the guest requires a successful lookup with the expected build and the exact `extended-update-v1` capability. The marker is an extra field in the existing `inspect-app-v2` success reply. Older hosts stop here.
 2. Compare the target, builds, byte count and SHA-256 prefix against Terminal and approve Check. The host receives a copy for preflight. This phase never calls Upgrade.
 3. Approve Update only for the same candidate. The host matches the complete digest, size, bundle and builds with the successful preflight, requires a fresh nonce and consumes the preflight within 60 seconds. Cancellation stops the operation. Do not insert other lookups between Check and Update.

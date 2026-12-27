@@ -57,6 +57,8 @@ private enum InstallPilotThread {
         var update: Bool { op == "upgrade-file-test-v1" || op == "upgrade-update-v2" }
         var general: Bool { op == "prepare-update-v2" || op == "upgrade-update-v2" }
         var hasArchive: Bool { !probe && !inspection }
+        // Only operations that return before device staging. Never infer this from a button title.
+        var checkOnly: Bool { probe || inspection || prepare }
         private static func build(_ value: String?) -> [Int]? {
             guard let value else { return nil }
             let parts = value.split(separator: ".", omittingEmptySubsequences: false)
@@ -144,7 +146,7 @@ private enum InstallPilotThread {
         }
     }
 
-    func poll() {
+    func poll(autoApproveChecks: Bool) {
         guard !running, UIApplication.shared.applicationState == .active else { return }
         if let current = pending {
             if ProcessInfo.processInfo.systemUptime - offeredAt > 75 {
@@ -182,6 +184,10 @@ private enum InstallPilotThread {
             return
         }
         offeredAt = ProcessInfo.processInfo.systemUptime
+        if autoApproveChecks && request.checkOnly {
+            start(request)
+            return
+        }
         pending = request
         request.reply("WAIT Confirm the request in Henge on this iPad")
     }
@@ -252,13 +258,17 @@ private enum InstallPilotThread {
 @MainActor struct InstallPilotUI: ViewModifier {
     @ObservedObject private var pilot = InstallPilot.shared
     let ready: Bool
-    init(ready: Bool) { self.ready = ready }
+    let autoApproveChecks: Bool
+    init(ready: Bool, autoApproveChecks: Bool) {
+        self.ready = ready
+        self.autoApproveChecks = autoApproveChecks
+    }
     func body(content: Content) -> some View {
         content
-            .task(id: ready) {
+            .task(id: ready ? autoApproveChecks : nil) {
                 guard ready else { return }
                 while !Task.isCancelled {
-                    pilot.poll()
+                    pilot.poll(autoApproveChecks: autoApproveChecks)
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }

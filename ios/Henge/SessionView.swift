@@ -49,6 +49,7 @@ struct SessionView: View {
     @State private var showDetails = false
     @State private var gamingMode: Int32 = -1 // mirrors the running VM, never written to disk
     @State private var keepMacAwake = false // applies to this running session only
+    @State private var autoApproveChecks = false
     @State private var controlsHidden = false
     @State private var showRevealHint = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -339,6 +340,7 @@ struct SessionView: View {
         }
         .onDisappear {
             activeScene = false
+            autoApproveChecks = false
             cancelText()
             launch?.cancel()
             Sharing.cancelSleepCheck()
@@ -353,7 +355,8 @@ struct SessionView: View {
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .modifier(InstallPilotUI(ready: activeScene && state == 1 && !guestAsleep && !pausing &&
-                                      !pauseWanted && !showDetails && !confirmStop && shutDownAsked == nil))
+                                      !pauseWanted && !showDetails && !confirmStop && shutDownAsked == nil,
+                                 autoApproveChecks: autoApproveChecks))
         .task(id: bootAttempt) { await run() }
         .task {
             await Sharing.bridge {
@@ -627,8 +630,11 @@ struct SessionView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
     }
 
+    // Ten touch targets, divider, spacing and padding in the floating bar.
+    private static let fullControlsWidth: CGFloat = 505
+
     private func controlInset(_ width: CGFloat, limit: CGFloat) -> CGFloat {
-        let buttons: CGFloat = width < 308 ? 6 : width < 352 ? 7 : width < 396 ? 8 : 9
+        let buttons: CGFloat = width < 308 ? 6 : width < 352 ? 7 : width < 396 ? 8 : width < Self.fullControlsWidth ? 9 : 10
         return max(0, min(limit, (width - buttons * 44) / 2))
     }
 
@@ -646,12 +652,12 @@ struct SessionView: View {
             : "Gaming Mode off, automatic CPU priority restored")
     }
 
-    private var canToggleAwake: Bool {
+    private var canToggleSessionOption: Bool {
         state == 1 && !pausing && !pauseWanted && !guestAsleep && shutDownAsked == nil
     }
 
     private func toggleKeepAwake() {
-        guard canToggleAwake else { return }
+        guard canToggleSessionOption else { return }
         // Both the toolbar and the compact menu cancel the pending sleep ticket
         // and start a fresh interval via resetAutoSleep() before this action.
         keepMacAwake.toggle()
@@ -660,12 +666,25 @@ struct SessionView: View {
             : "Keep Awake off, automatic sleep restored")
     }
 
+    private func toggleAutoChecks() {
+        guard autoApproveChecks || canToggleSessionOption else { return }
+        autoApproveChecks.toggle()
+        HengeLog.log("install", autoApproveChecks ? "Auto-approve checks on for this session" : "Auto-approve checks off")
+    }
+
+    private var autoChecksBackground: some View {
+        Circle().fill(autoApproveChecks ? Color.red : .clear).frame(width: 38, height: 38)
+    }
+
     @ViewBuilder private func sessionTools(tint: Color, width: CGFloat, spaced: Bool) -> some View {
         let on = gamingMode == 1
         let icon = on ? "gamecontroller.fill" : "gamecontroller"
         let status = gamingMode < 0 ? "Unavailable" : (on ? "On" : "Off")
         let cup = keepMacAwake ? "cup.and.saucer.fill" : "cup.and.saucer"
         let awakeAction = keepMacAwake ? "Turn Off Keep Awake" : "Turn On Keep Awake"
+        let checksIcon = autoApproveChecks ? "checkmark.shield.fill" : "checkmark.shield"
+        let checksAction = autoApproveChecks ? "Turn Off Auto-Approve Checks" : "Turn On Auto-Approve Checks"
+        let checksHint = "Approves connection checks, app lookups and update checks for this session. Install and Update still ask."
         let compact = width < 352
         if !compact {
             tool(icon, "Gaming Mode", tint: on ? Desk.accentLight : tint, action: toggleGamingMode)
@@ -675,7 +694,16 @@ struct SessionView: View {
                 .disabled(!canToggleGaming)
             if spaced { Spacer(minLength: 0) }
         }
-        if width < 396 {
+        if width >= 396 {
+            tool(cup, "Keep Awake", tint: keepMacAwake ? Desk.accentLight : tint, action: toggleKeepAwake)
+                .background(Circle().fill(Desk.accentLight.opacity(keepMacAwake ? 0.18 : 0)).frame(width: 38, height: 38))
+                .accessibilityValue(Text(keepMacAwake ? "On" : "Off"))
+                .accessibilityHint("Keeps the Mac running while Henge is in front, even on battery.")
+                .help(Text(awakeAction))
+                .disabled(!canToggleSessionOption)
+            if spaced { Spacer(minLength: 0) }
+        }
+        if width < Self.fullControlsWidth {
             Menu {
                 if width < 308 {
                     Button {
@@ -694,13 +722,23 @@ struct SessionView: View {
                     }
                     .disabled(!canToggleGaming)
                 }
+                if width < 396 {
+                    Button {
+                        resetAutoSleep()
+                        toggleKeepAwake()
+                    } label: {
+                        Label(awakeAction, systemImage: cup)
+                    }
+                    .disabled(!canToggleSessionOption)
+                }
                 Button {
                     resetAutoSleep()
-                    toggleKeepAwake()
+                    toggleAutoChecks()
                 } label: {
-                    Label(awakeAction, systemImage: cup)
+                    Label(checksAction, systemImage: checksIcon)
                 }
-                .disabled(!canToggleAwake)
+                .accessibilityHint(Text(checksHint))
+                .disabled(!autoApproveChecks && !canToggleSessionOption)
                 Button {
                     resetAutoSleep()
                     showDetails = true
@@ -708,21 +746,24 @@ struct SessionView: View {
                     Label("Details", systemImage: "info.circle")
                 }
             } label: {
-                Image(systemName: keepMacAwake ? cup : (compact && on ? icon : "ellipsis.circle"))
+                let showCup = width < 396 && keepMacAwake
+                let menuIcon = showCup ? cup : (compact && on ? icon : "ellipsis.circle")
+                Image(systemName: autoApproveChecks ? checksIcon : menuIcon)
                     .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(keepMacAwake || (compact && on) ? Desk.accentLight : tint)
+                    .foregroundStyle(autoApproveChecks ? .white : (showCup || (compact && on) ? Desk.accentLight : tint))
                     .frame(width: 44, height: 44)
+                    .background(autoChecksBackground)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Session controls and Details")
-            .accessibilityValue(Text("Gaming Mode \(status), Keep Awake \(keepMacAwake ? "On" : "Off")"))
+            .accessibilityValue(Text("Gaming Mode \(status), Keep Awake \(keepMacAwake ? "On" : "Off"), Auto-Approve Checks \(autoApproveChecks ? "On" : "Off")"))
         } else {
-            tool(cup, "Keep Awake", tint: keepMacAwake ? Desk.accentLight : tint, action: toggleKeepAwake)
-                .background(Circle().fill(Desk.accentLight.opacity(keepMacAwake ? 0.18 : 0)).frame(width: 38, height: 38))
-                .accessibilityValue(Text(keepMacAwake ? "On" : "Off"))
-                .accessibilityHint("Keeps the Mac running while Henge is in front, even on battery.")
-                .help(Text(awakeAction))
-                .disabled(!canToggleAwake)
+            tool(checksIcon, "Auto-Approve Checks", tint: autoApproveChecks ? .white : tint, action: toggleAutoChecks)
+                .background(autoChecksBackground)
+                .accessibilityValue(Text(autoApproveChecks ? "On" : "Off"))
+                .accessibilityHint(Text(checksHint))
+                .help(Text(checksAction))
+                .disabled(!autoApproveChecks && !canToggleSessionOption)
             if spaced { Spacer(minLength: 0) }
             tool("info.circle", "Details", tint: tint) { showDetails = true }
         }
@@ -1069,6 +1110,7 @@ struct SessionView: View {
 
     private func run() async {
         keepMacAwake = false
+        autoApproveChecks = false
         error = nil
         state = 0
         userCode = false
