@@ -35,10 +35,14 @@ fn identity<'a>(d: &'a Dictionary, bid: &str) -> Check<Identity<'a>> {
 }
 
 fn record<'a>(apps: &'a HashMap<String, Value>, bid: &str) -> Check<&'a Dictionary> {
-    if apps.keys().filter(|k| k.eq_ignore_ascii_case(bid)).count() != 1 {
-        return Err("Target app missing or ambiguous");
+    // A scoped lookup can omit the target. Only distinct returned keys can collide.
+    let mut matches = apps.iter().filter(|(key, _)| key.eq_ignore_ascii_case(bid));
+    let (key, value) = matches.next().ok_or("Target app missing from lookup")?;
+    if matches.next().is_some() {
+        return Err("Target app ambiguous (multiple bundle IDs differ only in case)");
     }
-    let d = apps.get(bid).and_then(Value::as_dictionary).ok_or("Invalid target app lookup")?;
+    if key != bid { return Err("Target bundle ID capitalization mismatch"); }
+    let d = value.as_dictionary().ok_or("Invalid target app lookup")?;
     if string(d, "CFBundleIdentifier") != Some(bid) {
         return Err("Target app identifier missing or inconsistent");
     }
@@ -435,9 +439,29 @@ mod tests {
         d.remove("Entitlements");
         let reply = inspect(&apps).unwrap();
         assert!(reply.contains("build other / missing entitlements") && !reply.contains("private"));
-        apps.insert(ID.to_lowercase(), false.into());
-        assert!(inspect(&apps).is_err());
-        assert!(inspect(&HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn distinguish_missing_ambiguous_and_mismatched_lookups() {
+        let mut apps = fixture();
+        let exact = apps.remove(ID).unwrap();
+        let ent = exact.as_dictionary().unwrap()["Entitlements"].as_dictionary().unwrap();
+        let rejected = |apps: &HashMap<String, Value>, reason: &'static str| {
+            assert_eq!(inspect(apps).unwrap_err(), reason);
+            assert_eq!(inspect_app(apps, ID).unwrap_err(), reason);
+            assert_eq!(check(apps, ID, ent, "1").unwrap_err(), reason);
+        };
+        rejected(&apps, "Target app missing from lookup");
+        apps.insert("org.example.Other".into(), false.into());
+        rejected(&apps, "Target app missing from lookup");
+        apps.insert(ID.to_ascii_lowercase(), exact.clone());
+        rejected(&apps, "Target bundle ID capitalization mismatch");
+        apps.insert(ID.into(), exact.clone());
+        rejected(&apps, "Target app ambiguous (multiple bundle IDs differ only in case)");
+        apps.remove(&ID.to_ascii_lowercase());
+        assert!(check(&apps, ID, ent, "1").is_ok());
+        apps.insert(ID.into(), false.into());
+        rejected(&apps, "Invalid target app lookup");
     }
 
     #[test]
