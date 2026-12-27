@@ -698,7 +698,7 @@ struct SessionView: View {
             tool(cup, "Keep Awake", tint: keepMacAwake ? Desk.accentLight : tint, action: toggleKeepAwake)
                 .background(Circle().fill(Desk.accentLight.opacity(keepMacAwake ? 0.18 : 0)).frame(width: 38, height: 38))
                 .accessibilityValue(Text(keepMacAwake ? "On" : "Off"))
-                .accessibilityHint("Keeps the Mac running while Henge is in front, even on battery.")
+                .accessibilityHint("Keeps the Mac and its display awake while Henge is in front, even on battery.")
                 .help(Text(awakeAction))
                 .disabled(!canToggleSessionOption)
             if spaced { Spacer(minLength: 0) }
@@ -1016,8 +1016,8 @@ struct SessionView: View {
                 Section("Henge Helper") {
                     if keepMacAwake {
                         Text(helperVersion != nil && helperVersion == Sharing.bundledHelperVersion
-                             ? "Keep Awake is on while Henge is in front. The Mac display can still turn off."
-                             : "Keep Awake has stopped Henge’s timer. The Mac can still sleep on its own until Henge Helper is up to date and running.")
+                             ? "Keep Awake prevents the Mac and its display from sleeping automatically while Henge is in front."
+                             : "Keep Awake has stopped Henge’s timer. The Mac or its display may still sleep until Henge Helper is up to date and running.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")

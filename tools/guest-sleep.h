@@ -2,26 +2,32 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
-// Owned by the helper's serial status loop. The display may turn off and
-// the user can still sleep the Mac manually. A lost connection cannot
-// leave a permanent assertion. Renew before releasing the previous one.
+// The helper's serial status loop renews both idle assertions on each fresh
+// pulse. Manual sleep still works. A frozen or lost connection expires both.
 typedef struct {
-    IOPMAssertionID assertion;
+    IOPMAssertionID system;
+    IOPMAssertionID display;
     uint64_t pulse;
 } HengeKeepAwake;
 
+static int hengeHoldIdle(CFStringRef type, CFStringRef name, IOPMAssertionID *token) {
+    return IOPMAssertionCreateWithDescription(type, name, NULL, NULL, NULL, 45.0,
+                                             kIOPMAssertionTimeoutActionTurnOff, token) == kIOReturnSuccess;
+}
+
 static int hengeUpdateKeepAwake(HengeKeepAwake *hold, uint64_t pulse) {
     if (pulse == hold->pulse) return 1;
-    IOPMAssertionID next = kIOPMNullAssertionID;
+    HengeKeepAwake next = { .pulse = pulse };
     if (pulse) {
-        IOReturn result = IOPMAssertionCreateWithDescription(
-            kIOPMAssertionTypePreventUserIdleSystemSleep, CFSTR("Henge Keep Awake"),
-            NULL, NULL, NULL, 45.0, kIOPMAssertionTimeoutActionTurnOff, &next);
-        if (result != kIOReturnSuccess) return 0;
+        if (!hengeHoldIdle(kIOPMAssertionTypePreventUserIdleSystemSleep, CFSTR("Henge Keep Awake"), &next.system)) return 0;
+        if (!hengeHoldIdle(kIOPMAssertionTypePreventUserIdleDisplaySleep, CFSTR("Henge Keep Awake display"), &next.display)) {
+            IOPMAssertionRelease(next.system);
+            return 0; // Keep the previous pair and retry on the next status reply.
+        }
     }
-    if (hold->assertion != kIOPMNullAssertionID) IOPMAssertionRelease(hold->assertion);
-    hold->assertion = next;
-    hold->pulse = pulse;
+    if (hold->system != kIOPMNullAssertionID) IOPMAssertionRelease(hold->system);
+    if (hold->display != kIOPMNullAssertionID) IOPMAssertionRelease(hold->display);
+    *hold = next;
     return 1;
 }
 

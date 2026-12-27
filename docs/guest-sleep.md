@@ -255,6 +255,32 @@ and requests background time if the app becomes inactive. iPadOS can still
 end the process before the write finishes. Wait for the saving message to
 clear and check for a warning before relying on recovery.
 
+### Keep Awake
+
+Turn on the coffee cup in the four-finger menu to suspend Henge’s idle timer
+and keep the iPad screen on for this foreground session. With the current
+Henge Helper, the Mac also blocks idle system and display sleep, like
+`caffeinate -di`. You can still put the Mac to sleep manually.
+
+To check immediately, run this in the Mac with the cup on, then off.
+Other processes such as `caffeinate` can keep running.
+
+```sh
+pmset -g assertions | grep -F '(Henge Helper)' | grep -F 'Henge Keep Awake'
+```
+
+Allow a few seconds for the next status reply. Expect one
+`PreventUserIdleSystemSleep` and one `PreventUserIdleDisplaySleep` while on,
+and no matching lines while off. A fresh pulse every 15 seconds renews both
+assertions. If the status connection stalls, both time out 45 seconds after
+the last renewal. To exercise expiry and recovery without sleeping the Mac,
+run these commands from the repository root.
+
+```sh
+make build/test_guest_assertions
+HENGE_TEST_KEEP_AWAKE_TIMEOUT=1 build/test_guest_assertions
+```
+
 ### Test on an iPad
 
 1. Save important work first. Start a Mac and check Details → Henge Helper.
