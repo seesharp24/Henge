@@ -201,7 +201,7 @@ MACH_MAGICS = {bytes.fromhex(m) for m in
                ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 
 
-def device_binary(path, expected_name, extension=False):
+def device_binary(path, expected_name, extension=False, *, loader_frameworks=False):
     """Read the thin arm64 Mach-O header and load commands without loading code."""
     with path.open("rb") as f:
         header = f.read(32)
@@ -241,7 +241,8 @@ def device_binary(path, expected_name, extension=False):
                 continue
             need(".." not in value.split("/"), "Parent traversal in library path.")
             if rpath:
-                need(value in ("/usr/lib/swift", "@executable_path/Frameworks"), "Unsupported runpath.")
+                need(value in ("/usr/lib/swift", "@executable_path/Frameworks")
+                     or (loader_frameworks and value == "@loader_path/Frameworks"), "Unsupported runpath.")
                 rpaths.append(value)
             elif cmd == 0xd:
                 names.append(value)
@@ -254,12 +255,16 @@ def device_binary(path, expected_name, extension=False):
     return versions[0], loads, rpaths
 
 
-def check_claims(binary, expected):
+def executable_claims(binary, *, allow_unsigned=False):
     result = sp.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(binary)],
                     capture_output=True, env={**os.environ, "LC_ALL": "C"})
-    need(result.returncode == 0 or (not expected and b"not signed at all" in result.stderr),
+    need(result.returncode == 0 or (allow_unsigned and b"not signed at all" in result.stderr),
          "Unable to inspect executable entitlements.")
-    claims = plistlib.loads(result.stdout) if result.stdout else {}
+    return plistlib.loads(result.stdout) if result.stdout else {}
+
+
+def check_claims(binary, expected):
+    claims = executable_claims(binary, allow_unsigned=not expected)
     need(claims == expected, "Unexpected executable entitlements. Capabilities must be preserved explicitly.")
 
 
@@ -491,12 +496,13 @@ def install_name(relative):
     return "@rpath/" + library_binary(relative).removeprefix("Frameworks/")
 
 
-def signing_order(layout, nodes):
+def signing_order(layout, nodes, *, runtime_libraries=()):
     """Follow static dependencies from executables and any reviewed runtime libraries."""
     names = {install_name(p): p for p in layout.libraries}
     todo = ["main"] + [ext.path for ext in layout.extensions]
     if layout.plan:
-        todo.extend(install_name(p) for p in layout.plan.runtime_libraries)
+        runtime_libraries = layout.plan.runtime_libraries
+    todo.extend(install_name(p) for p in runtime_libraries)
     reached = set()
     while todo:
         name = todo.pop()
@@ -759,16 +765,31 @@ def validate_signing_plan(app, layout, profile, ent, children):
         validate_extension(meta, parent, layout.plan)
 
 
-def sign_and_zip(app, profile, identity, ent, root, layout, children):
-    validate_signing_plan(app, layout, profile, ent, children)
-    if identity != "-":
-        print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
+def sign_libraries(app, layout, identity):
     for relative in layout.libraries:
         library = app / relative
         run(["/usr/bin/codesign", "--force", "--sign", identity, "--timestamp=none", library],
             "Signing " + library.name)
         run(["/usr/bin/codesign", "--verify", "--strict", library], "Signature verification for " + library.name)
         check_claims(app / library_binary(relative), {})
+
+
+def pack_signed(app, root, result):
+    # The workspace stays private. Preserve normal device bundle modes inside the IPA.
+    for entry in app.rglob("*"):
+        if entry.is_file():
+            entry.chmod(0o755 if entry.stat().st_mode & stat.S_IXUSR else 0o644)
+    run(["/usr/bin/codesign","--verify","--strict",app],"Signature verification")
+    with zipfile.ZipFile(result,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
+        for entry in sorted(app.rglob("*")):
+            if entry.is_file(): z.write(entry,entry.relative_to(root))
+
+
+def sign_and_zip(app, profile, identity, ent, root, layout, children):
+    validate_signing_plan(app, layout, profile, ent, children)
+    if identity != "-":
+        print("Signing with the matching guest Keychain identity. Approve codesign locally if prompted.",flush=True)
+    sign_libraries(app, layout, identity)
     for index, ext in enumerate(layout.extensions):
         child_profile, child_ent = children[ext.bid]
         child = app / ext.path
@@ -776,15 +797,8 @@ def sign_and_zip(app, profile, identity, ent, root, layout, children):
         run(["/usr/bin/codesign", "--verify", "--strict", child], "Extension signature verification")
         check_claims(child / ext.executable, child_ent)
     sign_target(app, profile, identity, ent, root / "signing.plist")
-    # The workspace stays private. Preserve normal device bundle modes inside the IPA.
-    for entry in app.rglob("*"):
-        if entry.is_file():
-            entry.chmod(0o755 if entry.stat().st_mode & stat.S_IXUSR else 0o644)
-    run(["/usr/bin/codesign","--verify","--strict",app],"Signature verification")
     result=root/"signed.ipa"
-    with zipfile.ZipFile(result,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
-        for entry in sorted(app.rglob("*")):
-            if entry.is_file(): z.write(entry,entry.relative_to(root))
+    pack_signed(app, root, result)
     if layout.libraries or layout.extensions:
         verify_framework_archive(result, app, layout, profile, ent, root, children)
     return result
@@ -999,6 +1013,8 @@ def decode_profile(blob):
             expiry = expiry.replace(tzinfo=UTC)
         return dict(team=team, prefix=prefix, pattern=allowed[len(prefix)+1:],
                     devices={d.upper() for d in devices}, expiry=expiry, certs=certs,
+                    app_groups=ent.get("com.apple.security.application-groups", []),
+                    team_entitlement=ent.get(TEAM_ID), platforms=p.get("Platform"),
                     increased_memory=ent.get(INCREASED_MEMORY) is True,
                     development=("iOS" in p.get("Platform", ["iOS"]) and bool(devices)
                                  and ent.get("get-task-allow") is True and not p.get("ProvisionsAllDevices")))
