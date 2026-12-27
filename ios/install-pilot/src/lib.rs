@@ -92,17 +92,28 @@ fn package(path: &str, bid: &str, host: &str, expected: &str) -> Check<File> {
     Ok(f)
 }
 
-async fn stage(afc:&mut AfcClient, path:&str, file:&mut File) -> Check<()> {
-    let expected=file.metadata().map_err(|_| "Cannot stat upload")?.len();
+fn verify_upload(hash:Sha256, sent:u64, expected:u64, digest:&str) -> Check<()> {
+    if sent != expected || format!("{:x}",hash.finalize()) != digest {
+        return Err("IPA changed during staging");
+    }
+    Ok(())
+}
+
+async fn stage(afc:&mut AfcClient, path:&str, file:&mut File, expected:u64, digest:&str) -> Check<()> {
     let mut fd=afc.open(path,AfcFopenMode::WrOnly).await.map_err(|_| "AFC open failed")?;
     let result:Check<()> = async {
         let mut buf=vec![0u8;CHUNK];
+        let mut hash=Sha256::new();
+        let mut sent=0u64;
         loop {
             let n=file.read(&mut buf).map_err(|_| "Reading staged IPA failed")?;
             if n==0 {break}
+            sent+=n as u64;
+            if sent>expected {return Err("IPA grew during staging")}
+            hash.update(&buf[..n]);
             fd.write_entire(&buf[..n]).await.map_err(|_| "AFC chunk write failed")?;
         }
-        Ok(())
+        verify_upload(hash,sent,expected,digest)
     }.await;
     let closed=fd.close().await;
     result?;
@@ -232,7 +243,7 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
     }
     let transaction = async {
         step.set("upload");
-        stage(&mut afc,&dst,&mut file).await?;
+        stage(&mut afc,&dst,&mut file,j.size,j.hash).await?;
         step.set("pre-write lookup");
         let mut verify=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot recheck app")?;
         let current=verify.get_apps(None, Some(vec![j.own.to_owned(), j.bid.to_owned()])).await
@@ -251,7 +262,7 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
                 if reason.starts_with("iPadOS") {reason}
                 else {"Update outcome unknown. Inspect the installed build before retrying"}
             })?;
-        } else {
+        } else if j.op == "install" {
             if current.keys().any(|x| x.eq_ignore_ascii_case(j.bid)) {
                 return Err("App already installed. Pilot will not update it");
             }
@@ -259,6 +270,8 @@ async fn run(j:Job<'_>, step:&Cell<&'static str>) -> Check<String> {
             step.set("installation");
             let mut install=Installer::connect_rsd(&mut adapter,&mut rsd).await.map_err(|_| "Cannot reconnect to Installation Proxy")?;
             install.install(dst.clone(),None).await.map_err(|e|classify_install(&e.to_string()))?;
+        } else {
+            return Err("Missing validated upgrade candidate");
         }
         Ok(())
     };
@@ -415,6 +428,46 @@ mod tests {
             for new in ["","0","1.8","1.9.0","1.10.0.1","2a","02","3.","+3","1234567890"] {
                 assert!(check(bid,"1.9",new).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn staging_matches_the_approved_bytes() {
+        let expected = format!("{:x}", Sha256::digest(b"approved"));
+        let hash = || Sha256::new().chain_update(b"app").chain_update(b"roved");
+        assert!(verify_upload(hash(), 8, 8, &expected).is_ok());
+        assert!(verify_upload(hash(), 8, 9, &expected).is_err());
+        let changed = Sha256::new().chain_update(b"approveD");
+        assert!(verify_upload(changed, 8, 8, &expected).is_err());
+    }
+
+    // The expected target comes from the offline test input, never a compiled release list.
+    #[test]
+    #[ignore = "requires a private pre-signed IPA and synthetic extended update cases"]
+    fn offline_extended_updates() {
+        let cases = std::path::PathBuf::from(std::env::var_os("HENGE_TEST_UPDATE_DIR").unwrap());
+        let signed = std::path::PathBuf::from(std::env::var_os("HENGE_TEST_SIGNED_UPDATE").unwrap());
+        let validate = |path:&std::path::Path| -> Check<String> {
+            let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+            let name = zip.file_names().find(|p| p.ends_with(".app/Info.plist")).unwrap().to_owned();
+            let mut data = Vec::new();
+            zip.by_name(&name).unwrap().take(524289).read_to_end(&mut data).unwrap();
+            let info:plist::Dictionary = plist::from_bytes(&data).unwrap();
+            let bid = info["CFBundleIdentifier"].as_string().unwrap();
+            let new = info["CFBundleVersion"].as_string().unwrap();
+            let digest = format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+            let mut file = package(path.to_str().unwrap(), bid, "org.example.Host", &digest)?;
+            let ent = update::candidate(&mut file, bid, new)?;
+            assert_eq!(file.stream_position().unwrap(), 0);
+            assert!(ent.len() > 2);
+            assert!(update::candidate(&mut file, bid, "invalid").is_err());
+            Ok(digest)
+        };
+        let real = validate(&signed).unwrap();
+        let synthetic = validate(&cases.join("valid.ipa")).unwrap();
+        assert_ne!(real, synthetic);
+        for case in ["team", "prefix", "version", "profile", "child", "extra", "library", "duplicate", "nested"] {
+            assert!(validate(&cases.join(format!("{case}.ipa"))).is_err(), "{case}");
         }
     }
 

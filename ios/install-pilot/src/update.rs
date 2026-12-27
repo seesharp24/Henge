@@ -91,18 +91,23 @@ pub fn inspect_app(apps: &HashMap<String, Value>, bid: &str) -> Check<String> {
     let count = installed_claims(d, bid)?.len();
     let version = string(d, "CFBundleVersion").filter(|v| build(v).is_some())
         .ok_or("Missing or unsupported installed build")?;
-    Ok(format!("APP LOOKUP / build {version} / user app, team and application ID present / {count} claims"))
+    Ok(format!("APP LOOKUP / build {version} / user app, team and application ID present / {count} claims / extended-update-v1"))
 }
 
 // Bound the read of a thin arm64 executable and locate only the
 // XML entitlements slot in its LC_CODE_SIGNATURE. iPadOS validates the signature
 // and profile. These claims are an additional mismatch check, not proof of trust.
 fn claims(exe: &[u8]) -> Option<Dictionary> {
+    signed_code(exe, 2)
+}
+
+// MH_EXECUTE requires a claims dictionary. MH_DYLIB must have no entitlement slots.
+fn signed_code(exe: &[u8], kind: usize) -> Option<Dictionary> {
     fn word(data: &[u8], offset: usize) -> Option<[u8; 4]> {
         data.get(offset..offset.checked_add(4)?)?.try_into().ok()
     }
     let le = |p| word(exe, p).map(u32::from_le_bytes).map(|n| n as usize);
-    if le(0)? != 0xfeedfacf || le(4)? != 0x0100000c || le(12)? != 2 { return None; }
+    if le(0)? != 0xfeedfacf || le(4)? != 0x0100000c || le(12)? != kind { return None; }
     let mut pos = 32;
     let end = 32 + le(20)?;
     if end > exe.len() || le(16)? > 1024 { return None; }
@@ -123,17 +128,27 @@ fn claims(exe: &[u8]) -> Option<Dictionary> {
     let be = |p| word(block, p).map(u32::from_be_bytes).map(|n| n as usize);
     if be(0)? != 0xfade0cc0 || be(4)? > block.len() || be(8)? > 64 { return None; }
     let mut ent = None;
+    let mut directory = false;
     let table_end = 12 + 8 * be(8)?;
     if table_end > be(4)? { return None; }
     for i in (12..table_end).step_by(8) {
-        if be(i)? != 5 { continue; }
+        let slot = be(i)?;
+        if slot == 0 {
+            let start = be(i + 4)?;
+            if directory || start < table_end || be(start)? != 0xfade0c02 ||
+                be(start+4)? < 8 || start + be(start+4)? > be(4)? { return None; }
+            directory = true;
+        }
+        if kind == 6 && matches!(slot, 5 | 7) { return None; }
+        if slot != 5 { continue; }
         let start = be(i + 4)?;
         if ent.is_some() || start < table_end || be(start)? != 0xfade7171 { return None; }
         let len = be(start + 4)?;
         if !(9..=32768).contains(&len) || start + len > be(4)? { return None; }
         ent = Some(plist::from_bytes(block.get(start+8..start+len)?).ok()?);
     }
-    ent
+    if !directory { return None; }
+    if kind == 6 { Some(Dictionary::new()) } else { ent }
 }
 
 pub fn file_test(file: &mut File) -> Check<Dictionary> {
@@ -175,9 +190,10 @@ type Archive<'a> = zip::ZipArchive<&'a mut File>;
 fn entry(zip: &mut Archive<'_>, path: &str, limit: u64) -> Check<Vec<u8>> {
     let file = zip.by_name(path).map_err(|_| "Missing update entry")?;
     if !(1..=limit).contains(&file.size()) { return Err("Invalid update entry size"); }
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read update entry")?;
-    if bytes.is_empty() || bytes.len() as u64 > limit { return Err("Invalid update entry length"); }
+    let size = file.size();
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read update entry")?;
+    if bytes.len() as u64 != size { return Err("Invalid update entry length"); }
     Ok(bytes)
 }
 
@@ -190,24 +206,87 @@ fn metadata(zip: &mut Archive<'_>, base: &str, kind: &str) -> Check<Dictionary> 
     Ok(info)
 }
 
-fn signed_app(zip: &mut Archive<'_>, base: &str, info: &Dictionary, bid: &str, new: &str) -> Check<Dictionary> {
+fn signed_app(zip: &mut Archive<'_>, base: &str, info: &Dictionary, bid: &str, new: &str,
+              code: &mut HashSet<String>) -> Check<Dictionary> {
     if string(info, "CFBundleIdentifier") != Some(bid) || string(info, "CFBundleVersion") != Some(new) {
         return Err("Candidate ID or build differs from approval");
     }
     let exe = string(info, "CFBundleExecutable").filter(|s| !s.is_empty() && !s.contains('/') &&
         s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_ .+-".contains(&b)))
         .ok_or("Invalid executable name")?;
-    if !zip.by_name(&format!("{base}embedded.mobileprovision")).is_ok_and(|f| f.size() > 0) {
+    if !zip.by_name(&format!("{base}embedded.mobileprovision")).is_ok_and(|f| (1..=4*1024*1024).contains(&f.size())) {
         return Err("Missing update provisioning profile");
     }
-    let ent = claims(&entry(zip, &format!("{base}{exe}"), 16*1024*1024)?)
+    let path = format!("{base}{exe}");
+    let ent = claims(&entry(zip, &path, 16*1024*1024)?)
         .ok_or("Cannot inspect update signing claims")?;
     identity(&ent, bid)?;
-    if ent.len() != 2 { return Err("Unsupported update entitlements"); }
+    code.insert(path);
     Ok(ent)
 }
 
-// Accept only the guest signer's flat layout. iPadOS still verifies the actual
+fn library(zip: &mut Archive<'_>, path: String, code: &mut HashSet<String>) -> Check<()> {
+    signed_code(&entry(zip, &path, 16*1024*1024)?, 6).ok_or("Invalid signed dynamic library")?;
+    code.insert(path);
+    Ok(())
+}
+
+// zip 6 indexes by name, so an exact duplicate can disappear from file_names().
+// These bounded updates use a single disk and a conventional central directory.
+fn finish_archive(zip: Archive<'_>) -> Check<()> {
+    let count = zip.len();
+    let offset = 22 + zip.comment().len() as i64;
+    let file = zip.into_inner();
+    let mut end = [0u8; 12];
+    file.seek(std::io::SeekFrom::End(-offset)).and_then(|_| file.read_exact(&mut end))
+        .map_err(|_| "Cannot read update directory")?;
+    if &end[..8] != b"PK\x05\x06\0\0\0\0" || end[8..10] != end[10..12] ||
+        u16::from_le_bytes([end[10], end[11]]) as usize != count {
+        return Err("Duplicate or inconsistent update directory");
+    }
+    file.rewind().map_err(|_| "Cannot rewind candidate")?;
+    Ok(())
+}
+
+// Reject additional executable code disguised as a resource. Read only the magic.
+fn check_resources(zip: &mut Archive<'_>, code: &HashSet<String>) -> Check<()> {
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|_| "Invalid update entry")?;
+        if f.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o100000)) {
+            return Err("Expected regular update files");
+        }
+        if code.contains(f.name()) { continue; }
+        let mut magic = [0u8; 8];
+        let n = f.size().min(8) as usize;
+        f.read_exact(&mut magic[..n]).map_err(|_| "Cannot inspect update resource")?;
+        let word = u32::from_be_bytes(magic[..4].try_into().unwrap());
+        if magic.starts_with(b"#!") || &magic == b"!<arch>\n" ||
+           matches!(word, 0xfeedface | 0xcefaedfe | 0xfeedfacf | 0xcffaedfe |
+                    0xcafebabe | 0xbebafeca | 0xcafebabf | 0xbfbafeca) {
+            return Err("Unexpected code outside update executables");
+        }
+    }
+    Ok(())
+}
+
+// The parent is compared in full against the installed record. A child has no
+// equivalent independent record, so only identity and debug claims are allowed.
+fn capabilities(ent: &Dictionary, child: bool) -> Check<()> {
+    for (key, value) in ent {
+        let valid = match key.as_str() {
+            TEAM | "application-identifier" => true, // already checked by identity()
+            "get-task-allow" => value.as_boolean().is_some(),
+            "com.apple.developer.kernel.increased-memory-limit" if !child => value.as_boolean().is_some(),
+            "com.apple.security.application-groups" if !child => value.as_array().is_some_and(|groups|
+                !groups.is_empty() && groups.iter().all(|g| g.as_string().is_some_and(|s| s.starts_with("group.") && s.len() > 6))),
+            _ => false,
+        };
+        if !valid { return Err("Unsupported update entitlements"); }
+    }
+    Ok(())
+}
+
+// Accept flat iOS development apps. iPadOS still verifies the actual
 // signatures and profiles. Never extract or execute code from this archive.
 pub fn candidate(file: &mut File, bid: &str, new: &str) -> Check<Dictionary> {
     if (bid.eq_ignore_ascii_case(SHARE) && bid != SHARE) ||
@@ -221,65 +300,97 @@ pub fn candidate(file: &mut File, bid: &str, new: &str) -> Check<Dictionary> {
             base.matches('/').count() == 2).then(|| base.to_owned())
     }).ok_or("Missing update app")?;
     let mut frameworks = HashSet::new();
+    let mut libraries = Vec::new();
+    let mut helper = None;
     for name in zip.file_names() {
         let path = name.strip_prefix(&root).ok_or("Unexpected file outside update app")?;
-        if path.len() > 1024 || path.split('/').any(|p| p.is_empty()) {
+        if path.len() > 1024 || path.split('/').count() > 64 || path.split('/').any(|p| p.is_empty()) {
             return Err("Invalid update member");
         }
         let mut parts = path.split('/');
         let folder = parts.next().unwrap_or("");
         let nested = parts.next().unwrap_or("");
-        let share = bid == SHARE && path.starts_with(CHILD);
+        let extension = folder == "PlugIns" && nested.strip_suffix(".appex").is_some_and(|s|
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_ .+-".contains(&c)));
         let framework = folder == "Frameworks" && nested.strip_suffix(".framework").is_some_and(|s|
             !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c)));
-        if (folder.eq_ignore_ascii_case("PlugIns") && !share) ||
-           (folder.eq_ignore_ascii_case("Frameworks") && !framework) {
+        let dylib = bid != SHARE && folder == "Frameworks" && parts.next().is_none() &&
+            nested.strip_suffix(".dylib").is_some_and(|s| !s.is_empty() &&
+                s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+.-".contains(&c)));
+        if (folder.eq_ignore_ascii_case("PlugIns") && !extension) ||
+           (folder.eq_ignore_ascii_case("Frameworks") && !framework && !dylib) {
             return Err("Unexpected extension or library in update");
         }
+        if extension {
+            let base = format!("PlugIns/{nested}/");
+            if !path.starts_with(&base) || (bid == SHARE && base != CHILD) ||
+                helper.as_ref().is_some_and(|prior| prior != &base) {
+                return Err("Expected one direct app extension");
+            }
+            helper = Some(base);
+        }
+        if dylib { libraries.push(name.to_owned()); }
         if framework { frameworks.insert(nested.to_owned()); }
         for (i, part) in path.split('/').enumerate() {
             let p = part.to_ascii_lowercase();
-            if p.ends_with(".app") || p.ends_with(".dylib") || p.ends_with(".xpc") ||
-               (p.ends_with(".appex") && !(i == 1 && share)) ||
+            if p.ends_with(".app") || p.ends_with(".xpc") || p.ends_with(".p8") || p.ends_with(".p12") || p.ends_with(".a") ||
+               (p.ends_with(".dylib") && !(i == 1 && dylib)) ||
+               (p.ends_with(".appex") && !(i == 1 && extension)) ||
                (p.ends_with(".framework") && !(i == 1 && framework)) ||
                (p.ends_with(".mobileprovision") && path != "embedded.mobileprovision" &&
-                !(share && path == "PlugIns/HengeShare.appex/embedded.mobileprovision")) {
+                !(extension && path == format!("PlugIns/{nested}/embedded.mobileprovision"))) {
                 return Err("Unsupported nested update layout");
             }
         }
     }
+    let mut code = HashSet::new();
     let info = metadata(&mut zip, &root, "APPL")?;
-    let ent = signed_app(&mut zip, &root, &info, bid, new)?;
+    let ent = signed_app(&mut zip, &root, &info, bid, new, &mut code)?;
+    capabilities(&ent, false)?;
+    for path in libraries { library(&mut zip, path, &mut code)?; }
     for name in &frameworks {
         let base = format!("{root}Frameworks/{name}/");
         let fw = metadata(&mut zip, &base, "FMWK")?;
         let exe = name.trim_end_matches(".framework");
         if string(&fw,"CFBundleExecutable") != Some(exe) ||
-            !zip.by_name(&format!("{base}{exe}")).is_ok_and(|f| f.size() > 0) ||
+            !string(&fw,"CFBundleIdentifier").is_some_and(super::alnum_id) ||
             (bid == SHARE && (base != format!("{root}{TEXT_KIT}") ||
                 string(&fw,"CFBundleIdentifier") != Some("com.seesharp24.HengeTextKit241"))) {
             return Err("Invalid embedded framework");
         }
+        library(&mut zip, format!("{base}{exe}"), &mut code)?;
     }
-    if bid == SHARE {
-        let base = format!("{root}{CHILD}");
+    if bid == SHARE && (helper.is_none() || ent.len() != 2) {
+        return Err("Expected the original Share app and extension");
+    }
+    if let Some(relative) = helper {
+        let base = format!("{root}{relative}");
         let child = metadata(&mut zip, &base, "XPC!")?;
-        let id = format!("{bid}.Share");
-        let child_ent = signed_app(&mut zip, &base, &child, &id, new)?;
+        let id = string(&child, "CFBundleIdentifier").filter(|s| super::alnum_id(s) &&
+            s.starts_with(&format!("{bid}."))).ok_or("Extension ID outside parent")?;
+        let child_ent = signed_app(&mut zip, &base, &child, id, new, &mut code)?;
+        capabilities(&child_ent, true)?;
+        let a = identity(&ent, bid)?;
+        let b = identity(&child_ent, id)?;
         let extension = child.get("NSExtension").and_then(Value::as_dictionary)
-            .ok_or("Missing Share extension metadata")?;
-        let version = string(&info, "CFBundleShortVersionString").ok_or("Missing Share version")?;
-        if frameworks.len() != 1 || string(&info,"CFBundleExecutable") != Some("ShareTest") ||
-            string(&child,"CFBundleExecutable") != Some("HengeShare") ||
+            .ok_or("Missing extension metadata")?;
+        let version = string(&info, "CFBundleShortVersionString").filter(|v| !v.is_empty())
+            .ok_or("Missing parent version")?;
+        if a.team != b.team || a.app.strip_suffix(bid) != b.app.strip_suffix(id) ||
             string(&child,"CFBundleShortVersionString") != Some(version) ||
+            !string(extension,"NSExtensionPointIdentifier").is_some_and(super::alnum_id) {
+            return Err("Extension identity, version or extension point mismatch");
+        }
+        if bid == SHARE && (id != format!("{bid}.Share") || child_ent.len() != 2 ||
+            frameworks.len() != 1 || string(&info,"CFBundleExecutable") != Some("ShareTest") ||
+            string(&child,"CFBundleExecutable") != Some("HengeShare") ||
             string(extension,"NSExtensionPointIdentifier") != Some("com.apple.share-services") ||
-            string(extension,"NSExtensionPrincipalClass") != Some("HengeShare.ShareViewController") ||
-            identity(&child_ent, &id)?.team != identity(&ent, bid)?.team {
+            string(extension,"NSExtensionPrincipalClass") != Some("HengeShare.ShareViewController")) {
             return Err("Share extension differs from the approved app");
         }
     }
-    drop(zip);
-    file.rewind().map_err(|_| "Cannot rewind candidate")?;
+    check_resources(&mut zip, &code)?;
+    finish_archive(zip)?;
     Ok(ent)
 }
 
@@ -290,7 +401,7 @@ pub fn check(apps: &HashMap<String, Value>, bid: &str, ent: &Dictionary, build: 
     if string(d,"CFBundleVersion") != Some(build) {return Err("Installed build mismatch")}
     let installed = installed_claims(d, bid)?;
     if identity(installed, bid)? != identity(ent, bid)? {return Err("Target signing identity mismatch")}
-    // The guest signs only minimal identity claims. Refuse silent capability loss.
+    // Never add or lose a capability on a general update.
     if bid != ID && installed != ent {
         return Err("Installed entitlements differ from this development app");
     }
@@ -380,6 +491,41 @@ mod tests {
             .insert("keychain-access-groups".into(),Value::Array(vec![]));
         assert!(check(&apps,SHARE,&ent,"1").is_err());
     }
+    #[test]
+    fn extended_claims_follow_the_installed_user_app() {
+        let id = "org.example.Editor";
+        let groups = "com.apple.security.application-groups";
+        let mut app = fixture().remove(ID).unwrap().into_dictionary().unwrap();
+        app.insert("CFBundleIdentifier".into(), id.into());
+        let ent = app.get_mut("Entitlements").unwrap().as_dictionary_mut().unwrap();
+        ent.insert("application-identifier".into(), format!("OTHER.{id}").into());
+        ent.insert("get-task-allow".into(), true.into());
+        ent.insert(groups.into(), Value::Array(vec!["group.example".into()]));
+        let candidate = ent.clone();
+        let mut apps = HashMap::from([(id.to_owned(), app.into())]);
+        assert!(capabilities(&candidate, false).is_ok());
+        assert!(capabilities(&candidate, true).is_err());
+        assert!(inspect_app(&apps, id).unwrap().ends_with(" / extended-update-v1"));
+        assert!(check(&apps, id, &candidate, "1").is_ok());
+        assert!(check(&apps, id, &candidate, "2").is_err());
+        for (key, value) in [(groups, Value::Array(vec!["group.other".into()])),
+             ("application-identifier", format!("CHANGED.{id}").into()), (TEAM, "WRONG".into()),
+             ("com.apple.developer.kernel.increased-memory-limit", true.into())] {
+            let mut altered = candidate.clone();
+            altered.insert(key.into(), value);
+            assert!(check(&apps, id, &altered, "1").is_err());
+        }
+        let mut lost = candidate.clone();
+        lost.remove(groups);
+        assert!(check(&apps, id, &lost, "1").is_err());
+        apps.get_mut(id).unwrap().as_dictionary_mut().unwrap().insert("CFBundleVersion".into(), "2".into());
+        assert!(check(&apps, id, &candidate, "2").is_ok());
+        assert!(check(&apps, id, &candidate, "1").is_err());
+        apps.insert(id.to_lowercase(), false.into());
+        assert!(check(&apps, id, &candidate, "2").is_err());
+        assert!(check(&HashMap::new(), id, &candidate, "2").is_err());
+    }
+
     #[test]
     fn reject_malformed_code() {
         for len in 0..80 { assert!(claims(&vec![0xff;len]).is_none()); }
