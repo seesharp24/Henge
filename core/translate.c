@@ -1443,7 +1443,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
     put(e, SUB_X(U, addr, U));
-    if (op.align && op.bytes > 1) {
+    int check_align = op.align && op.bytes > 1;
+    if (check_align) {
         /* and U, U, #~(0x3fff & ~(bytes-1)) after taking the adjustment back off:
            zero only if same page and aligned */
         uint32_t k = __builtin_ctz(op.bytes);
@@ -1457,11 +1458,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* A tag hit with bad alignment takes this same miss path. A refill cannot fix it. */
+    uint32_t rflags = can_refill ? HV_REFILL_ENABLED | (check_align ? HV_REFILL_ALIGN : 0) |
+                                  op.store | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                     /* An exact bounds recheck alone must never bypass an alignment check. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !check_align && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});

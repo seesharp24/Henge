@@ -1,7 +1,11 @@
 #include "harness.h"
+#include "exception.h"
+#include "memop.h"
+#include "mmu.h"
 #include "translate.h"
 
 #include <stdlib.h>
+#include <unistd.h>
 
 DECLARE_PROGRAM(arith);
 DECLARE_PROGRAM(loop);
@@ -24,6 +28,81 @@ static const TestProgram programs[] = {
     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits), TEST_PROGRAM(hop),
     TEST_PROGRAM(bit_chain),
 };
+
+/* Enter one translated block, stopping on the first exit (including a guest
+   abort). A refill loop never exits the block, so bound the entire test. */
+static int test_rcpc_jit(HvMachine *m, uint64_t sp) {
+    static HvCpu cpu;
+    static uint8_t ram[32768] __attribute__((aligned(16384)));
+    const uint64_t page = 0x40000000, pc = 0x100004;
+    const uint64_t src = 0x1122334455667788ull, initial = 0x8877665544332211ull;
+    const struct {
+        uint32_t insn;
+        int imm, offset, fault;
+    } cases[] = { /* STLUR / LDAPUR X22, [X6 or X15, #imm9] */
+        {0xd90000d6, 0, 0x1b5c, 1}, {0xd94000d6, 0, 0x1b5c, 1},
+        {0xd90000d6, 0, 0x1b58, 0}, {0xd94000d6, 0, 0x1b58, 0},
+        {0xd90001f6, 4, 0x1b5c, 1}, {0xd94001f6, -4, 0x1b5c, 1},
+        {0xd90001f6, -4, 0x1b58, 0}, {0xd94001f6, 4, 0x1b58, 0},
+        {0xd90000d6, 0, 0x3ff4, 1}, {0xd94000d6, 0, 0x3ff4, 1}, /* fits but misaligned */
+        {0xd90000d6, 0, 0x3ff8, 0}, {0xd94000d6, 0, 0x3ff8, 0}, /* last aligned word */
+        {0xd90000d6, 0, 0x3ffc, 1}, {0xd94000d6, 0, 0x3ffc, 1}, /* spans two pages */
+        {0xc89ffcd6, 0, 0x1b5c, 1}, {0xc8dffcd6, 0, 0x1b5c, 1}, /* STLR / LDAR */
+        {0xf80000d6, 0, 0x1b5c, 0}, {0xf80000d6, 0, 0x3ff4, 0}, /* ordinary STUR */
+    };
+    if (hv_machine_add_ram(m, page, sizeof ram, ram, 0)) return 1;
+    m->stop_pc = pc + 4;
+    m->stop_pc2 = 0x400; /* synchronous exception vector from EL0 */
+    m->stats_interval = 1000000;
+    int bad = 0;
+    alarm(15);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint32_t insn = cases[i].insn | ((uint32_t)cases[i].imm & 511) << 12;
+        /* MOV X15, X1 makes the base live across the lookup and exercises its retry reload. */
+        uint32_t code[] = {0xaa0103ef, insn};
+        HvBlock b = {.va = pc - 4, .pa = pc - 4};
+        HvMemOp op;
+        if (hv_mem_decode(insn, &op) || (cases[i].fault && !op.align) ||
+            hv_translate_block(m, &b, code, 2)) {
+            printf("RCpc JIT: unsafe decode or translation failure %08x\n", insn);
+            bad = 1;
+            break;
+        }
+        for (int warm = 0; warm <= 1; warm++) {
+            int off = cases[i].offset, fault = cases[i].fault;
+            uint64_t va = page + off, pa;
+            hv_cpu_reset(&cpu, m);
+            cpu.el = cpu.spsel = 0;
+            cpu.sp = sp;
+            cpu.pc = b.va;
+            cpu.x[6] = cpu.x[1] = va - cases[i].imm;
+            cpu.x[22] = src;
+            memcpy(ram + off, &initial, 8);
+            if (warm && (hv_mmu_access(&cpu, va, op.store ? HV_ACC_WRITE : HV_ACC_READ, 0, &pa) || pa != va)) return 1;
+            HvStats *s = hv_cpu_stats(&cpu);
+            uint64_t helpers = s->helper[HV_OP_MEM], refills = s->refills;
+            hv_enter(&cpu, b.code);
+            uint64_t expected = !fault && op.store ? src : initial;
+            uint32_t esr = (uint32_t)HV_EC_DABT_LOWER << 26 | 1u << 25 | (uint32_t)op.store << 6 | HV_FSC_ALIGNMENT;
+            int exact = !op.align && off == 0x3ff4;
+            int helper = hv_knob[HV_K_PREDSTAT] || fault || (exact && (!warm || !hv_knob[HV_K_RECHECK]));
+            if (cpu.pc != (fault ? 0x400 : pc + 4) || (cpu.exit_reason == HV_EXIT_EXCEPTION) != fault ||
+                (fault && (cpu.esr_el1 != esr || cpu.far_el1 != va || cpu.elr_el1 != pc)) ||
+                cpu.x[op.rn] != va - cases[i].imm || cpu.x[22] != (!fault && op.load ? initial : src) ||
+                memcmp(ram + off, &expected, 8) || s->helper[HV_OP_MEM] - helpers != (unsigned)helper ||
+                s->refills - refills != (unsigned)(!warm && !helper)) {
+                printf("RCpc JIT: FAIL %08x off %x warm %d pc %llx esr %llx helpers %llu refills %llu\n",
+                       insn, off, warm, (unsigned long long)cpu.pc, (unsigned long long)cpu.esr_el1,
+                       (unsigned long long)(s->helper[HV_OP_MEM] - helpers), (unsigned long long)(s->refills - refills));
+                bad = 1;
+            }
+        }
+    }
+    alarm(0);
+    m->stop_pc = m->stop_pc2 = m->stats_interval = 0;
+    printf("RCpc JIT: cold and warm TLB, guest aborts and page end: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
 
 /* The upper five bits of an imm19 displacement overlap the bit number
    in TBZ/TBNZ. Check the encoding independently of the linker's mask. */
@@ -243,6 +322,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_bit_branch_range() + test_eviction_branch_range() + test_incoming_slots();
+    failed += test_rcpc_jit(&m, sp);
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

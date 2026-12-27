@@ -154,6 +154,7 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op) {
     if ((insn & 0x3f200c00) == 0x19000000) { /* LDAPUR/STLUR (RCpc, unscaled) */
         uint32_t opc = (insn >> 22) & 3;
         op->kind = HV_MEM_ORDERED;
+        op->align = 1; /* Like LDAR/STLR, check the effective address, including imm9. */
         op->mode = HV_ADDR_OFFSET;
         op->imm = sext((insn >> 12) & 0x1ff, 9);
         op->size = size;

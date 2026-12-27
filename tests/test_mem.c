@@ -2,6 +2,8 @@
 
 #include <stdlib.h>
 
+#include "exception.h"
+#include "memop.h"
 #include "mmu.h"
 #include "translate.h"
 
@@ -110,6 +112,59 @@ static void mmu_on_el0(HvCpu *cpu) {
     hv_tlb_flush(cpu);
 }
 
+/* Only the emulator sees these guest operands. Never run a misaligned
+   ordered instruction as a native reference. */
+static int test_rcpc_memory(HvMachine *m) {
+    static HvCpu cpu;
+    const uint64_t pc = 0x100004, va = (uintptr_t)data + 0x1b5c;
+    const uint64_t value = 0x8070605080408182ull;
+    const struct {
+        uint32_t word, bytes;
+        int imm, store;
+        uint64_t loaded;
+    } cases[] = { /* Rt = x22, Rn = x6. The base alone need not be aligned. */
+        {0xd90000d6, 8, 0, 1, 0}, {0xd94000d6, 8, 0, 0, value},
+        {0x990000d6, 4, -4, 1, 0}, {0x998000d6, 4, 7, 0, 0xffffffff80408182ull}, /* LDAPURSW */
+        {0x590000d6, 2, 255, 1, 0}, {0x59c000d6, 2, -256, 0, 0xffff8182}, /* LDAPURSH W */
+        {0x190000d6, 1, 1, 1, 0}, {0x198000d6, 1, -1, 0, 0xffffffffffffff82ull}, /* LDAPURSB X */
+    };
+    hv_cpu_reset(&cpu, m);
+    mmu_on_el0(&cpu);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint32_t bytes = cases[i].bytes, store = cases[i].store;
+        uint32_t insn = cases[i].word | ((uint32_t)cases[i].imm & 511) << 12;
+        HvMemOp op;
+        if (hv_mem_decode(insn, &op) || op.kind != HV_MEM_ORDERED || !op.align ||
+            op.bytes != bytes || op.store != store || op.load == store || op.imm != cases[i].imm) goto fail;
+        uint32_t flags = HV_REFILL_ENABLED | (bytes - 1) << 3 | store;
+        if (bytes > 1) flags |= HV_REFILL_ALIGN;
+        for (unsigned delta = 0; delta < bytes; delta++) {
+            uint64_t addr = (va & ~(uint64_t)(bytes - 1)) + delta;
+            uint64_t initial = store ? ~value : value, expected = initial;
+            memcpy((void *)(uintptr_t)addr, &initial, 8);
+            cpu.x[6] = addr - cases[i].imm;
+            uint64_t rt = store ? value : ~value;
+            cpu.x[22] = rt;
+            if (hv_tlb_refill(&cpu, addr, flags) != (delta != 0)) goto fail;
+            if (hv_mem_emulate(&cpu, insn, pc) != (delta != 0)) goto fail;
+            if (delta) {
+                if (cpu.far_el1 != addr || cpu.elr_el1 != pc ||
+                    cpu.esr_el1 != ((uint32_t)HV_EC_DABT_LOWER << 26 | 1u << 25 | store << 6 | HV_FSC_ALIGNMENT)) goto fail;
+                hv_eret(&cpu);
+            } else if (store) memcpy(&expected, &value, bytes);
+            if (memcmp((void *)(uintptr_t)addr, &expected, 8) ||
+                cpu.x[22] != (delta || store ? rt : cases[i].loaded)) goto fail;
+        }
+        continue;
+    fail:
+        printf("RCpc memory: FAIL insn %08x base %llx far %llx esr %llx\n", insn,
+               (unsigned long long)cpu.x[6], (unsigned long long)cpu.far_el1, (unsigned long long)cpu.esr_el1);
+        return 1;
+    }
+    puts("RCpc memory: EL0 decode, refill, alignment and signed loads ok");
+    return 0;
+}
+
 /* A device that logs every access and answers reads with offset * 0x01010101 + size. */
 typedef struct { uint64_t off, val; unsigned size, write; } DevAccess;
 static DevAccess dev_log[32];
@@ -180,7 +235,7 @@ int main(void) {
 
     static const char *mode_names[] = {"C slow path", "fast path", "fast path, MMU on", "fast path, EL0", "EL0 + forwarding"};
     size_t count = sizeof programs / sizeof programs[0];
-    int failed = 0;
+    int failed = test_rcpc_memory(&m);
     static uint8_t native_data[DATA_SIZE];
     uint64_t original_words = 0;
     for (int mode = 0; mode < 5; mode++) {

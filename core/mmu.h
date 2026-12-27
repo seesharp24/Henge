@@ -64,6 +64,9 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid); /* asid -1: every 
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
+/* The thunk passes 11 bits: write, table (2), bytes - 1 (6), enabled, natural alignment. */
+#define HV_REFILL_ENABLED (1u << 9)
+#define HV_REFILL_ALIGN   (1u << 10)
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
 /* Temporary input translation for a loop whose output uses the same slot. */
