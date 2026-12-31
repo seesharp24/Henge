@@ -51,10 +51,14 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
   idle desktop, rotate the phone, use keyboard/mouse through the dock, and end
   the session while connected. These individual lifecycle cases, other devices
   and AirPlay have not been separately verified.
-- **Sharing** (`Henge/Sharing.swift`, `host/share.c`,
+- **Sharing** (`Henge/Sharing.swift`, `Henge/SharedFolders.swift`, `devices/virtio_fs.c`, `host/share.c`,
   [docs/architecture.md](../docs/architecture.md)): the Shared folder in Files and
   the clipboard. The Mac's clipboard follows along; going the other way uses the
   system paste button, since iOS asks permission when an app reads it on its own.
+  In **Details → Shared Folders**, new folders use the display name supplied by Files
+  when available. Tap a linked folder to change its name in the Mac's My Shared Files
+  volume (`~/Henge`). Existing names remain until you rename them. The original
+  folder and its bookmark stay in place. Refresh Finder and update any saved paths.
 - **Hardware input** (`Henge/Hardware.swift`): a keyboard's keys go to the Mac's
   USB keyboard by HID usage, which is how iOS reports them. Settings → Keyboard
   can map Control-Tab, Control-Q and Control-Space to their Command equivalents

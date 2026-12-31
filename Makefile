@@ -16,7 +16,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
-        $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory
+        $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_shared_folders $(B)/test_photo_export $(B)/test_session_memory
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -157,6 +157,9 @@ $(B)/test_guest_sleep: ios/Henge/GuestSleep.swift tests/test_guest_sleep.swift |
 	xcrun --sdk macosx swiftc $^ -o $@
 
 $(B)/test_machine_files: ios/Henge/MachineFiles.swift tests/test_machine_files.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_shared_folders: ios/Henge/SharedFolders.swift tests/test_shared_folders.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
 $(B)/test_photo_export: ios/Henge/PhotoExportBatch.swift ios/Henge/ExportJob.swift tests/test_photo_export.swift | $(B)

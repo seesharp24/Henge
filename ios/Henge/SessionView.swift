@@ -68,6 +68,7 @@ struct SessionView: View {
     @State private var helperRunning = false
     @State private var helperVersion: String?
     @State private var sharedFolders: [SharedFolders.Entry] = []
+    @State private var renamingFolder: SharedFolders.Entry?
     @State private var pickingFolder = false
     @State private var folderMessage: String?
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
@@ -999,7 +1000,21 @@ struct SessionView: View {
                 Section("Shared Folders") {
                     LabeledContent("Shared", value: "Henge in Files")
                     ForEach(sharedFolders) { folder in
-                        LabeledContent(folder.name, value: SharedFolders.isShared(folder.name) ? "" : "Not connected")
+                        Button {
+                            renamingFolder = folder
+                        } label: {
+                            HStack {
+                                Text(folder.name).foregroundStyle(.primary)
+                                Spacer()
+                                if !SharedFolders.isShared(folder.name) {
+                                    Text("Not connected").foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "pencil").foregroundStyle(.tint)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Rename this folder on the Mac")
                     }
                     .onDelete { offsets in
                         for name in offsets.map({ sharedFolders[$0].name }) { SharedFolders.remove(name) }
@@ -1009,7 +1024,7 @@ struct SessionView: View {
                     if let folderMessage {
                         Text(folderMessage)
                     }
-                    Text("On the Mac, each one is a folder in My Shared Files (Finder, Locations), which is also the Henge folder in the Mac's home folder. If Finder already shows My Shared Files, click it again to see a new one. A folder on an SD card or a drive is there while it's connected; after plugging it back in, open Details again. Swipe left on one to stop sharing it.")
+                    Text("Tap a folder to rename it on the Mac. Swipe left to stop sharing it. In Finder, open My Shared Files under Locations, or open Henge in your home folder. Reopen My Shared Files to refresh the list. After reconnecting a drive, open Details again.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 PhotoExportSection(macName: mac.name)
@@ -1069,6 +1084,12 @@ struct SessionView: View {
             }
             .navigationTitle("Details")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $renamingFolder) { folder in
+                RenameSharedFolder(original: folder.name) {
+                    sharedFolders = SharedFolders.entries
+                    folderMessage = nil
+                }
+            }
             .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
                 switch result {
                 case .success(let url): folderMessage = SharedFolders.add(url)
@@ -1509,5 +1530,62 @@ struct SessionView: View {
             henge_vm_stop()
         }
         close()
+    }
+}
+
+private struct RenameSharedFolder: View {
+    let original: String
+    let didRename: () -> Void
+    @State private var name: String
+    @State private var error: String?
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    init(original: String, didRename: @escaping () -> Void) {
+        self.original = original
+        self.didRename = didRename
+        _name = State(initialValue: original)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name on Mac", text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                        .onChange(of: name) { _, _ in error = nil }
+                    if let error { Text(error).foregroundStyle(.red) }
+                } header: {
+                    Text("Name on Mac")
+                } footer: {
+                    Text("The original folder in Files keeps its name. Update any Mac shortcuts or scripts that use the old path.")
+                }
+            }
+            .navigationTitle("Rename Shared Folder")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Rename", action: save)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == original)
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() {
+        if let issue = SharedFolders.rename(original, to: name) {
+            error = issue
+            focused = true
+            return
+        }
+        didRename()
+        dismiss()
     }
 }

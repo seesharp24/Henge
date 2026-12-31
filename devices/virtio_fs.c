@@ -1650,6 +1650,16 @@ int hv_virtio_fs_add_folder(const char *name, const char *path) {
     return 0;
 }
 
+int hv_virtio_fs_rename_folder(const char *name, const char *new_name) {
+    if (!name || !new_name || bad_name(new_name) || strlen(new_name) > NAME_MAX) return -EINVAL;
+    pthread_mutex_lock(&extra_mu);
+    int i = extra_by_name(name), j = extra_by_name(new_name);
+    int error = i < 0 ? -ENOENT : j >= 0 && j != i ? -EEXIST : 0;
+    if (!error) strlcpy(extras[i].name, new_name, sizeof extras[i].name);
+    pthread_mutex_unlock(&extra_mu);
+    return error;
+}
+
 int hv_virtio_fs_dup_folder(const char *name) {
     pthread_mutex_lock(&extra_mu);
     int i = extra_by_name(name);
@@ -1776,10 +1786,22 @@ size_t hv_virtio_fs_state(HvVirtioFs *f, uint8_t *buf, size_t n) {
     for (uint64_t i = ROOT_ID + 1; i < t->next_id; i++) {
         Node *x = t->nodes[i];
         if (!x) continue;
-        uint32_t k = (uint32_t)strlen(x->name);
+        /* An added folder is identified by serial while running, but by name on disk.
+           Use its current alias even if the guest hasn't looked it up since the rename.
+           An empty alias keeps a removed node from attaching to a reused name. */
+        char alias[NAME_MAX + 1];
+        const char *name = x->name;
+        if (x->extra) {
+            pthread_mutex_lock(&extra_mu);
+            int j = extra_by_serial(x->extra);
+            strlcpy(alias, j >= 0 ? extras[j].name : "", sizeof alias);
+            pthread_mutex_unlock(&extra_mu);
+            name = alias;
+        }
+        uint32_t k = (uint32_t)strlen(name);
         put(&b, &x->id, 8), put(&b, &x->parent, 8), put(&b, &x->nlookup, 8), put(&b, &x->dev, 8), put(&b, &x->ino, 8);
         uint8_t top = x->extra != 0;
-        put(&b, &k, 4), put(&b, x->name, k), put(&b, &top, 1);
+        put(&b, &k, 4), put(&b, name, k), put(&b, &top, 1);
     }
     put(&b, &hcount, 8);
     for (uint64_t i = 0; i < t->nhandles; i++) {

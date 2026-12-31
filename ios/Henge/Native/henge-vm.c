@@ -609,6 +609,7 @@ void henge_vm_share(const char *folder, const char *socket_path, const char *age
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 int henge_vm_share_folder(const char *name, const char *path) { return -hv_virtio_fs_add_folder(name, path); }
+int henge_vm_rename_folder(const char *name, const char *new_name) { return -hv_virtio_fs_rename_folder(name, new_name); }
 void henge_vm_unshare_folder(const char *name) { hv_virtio_fs_remove_folder(name); }
 int henge_vm_shared_file_open(uint64_t device, uint64_t inode) {
     if (!lock_running()) return -1;

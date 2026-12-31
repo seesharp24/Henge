@@ -125,6 +125,7 @@ void henge_vm_share_helper(const char *path, const char *version);
 /* Another folder of this device's (picked in Files: an SD card, a drive, another app's folder), shown to the Mac inside
    the shared folder as name. Any time, also while the Mac runs; the same name again replaces it. 0, or an errno. */
 int henge_vm_share_folder(const char *name, const char *path);
+int henge_vm_rename_folder(const char *name, const char *new_name);
 void henge_vm_unshare_folder(const char *name);
 long henge_share_helper_seen(char *version, size_t n);
 int henge_share_guest_memory(uint32_t *swap_mb);

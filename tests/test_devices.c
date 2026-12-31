@@ -785,13 +785,32 @@ static void test_virtio_fs(const char *dir) {
     uint8_t sfc[80] = {0};
     check("STATFS of the added folder", (uint32_t)fs_call(17, top, NULL, 0, sfc, sizeof sfc, NULL), 0);
 
-    /* Saved and put back with the folder still added: its node finds it again by name. */
+    check("missing alias", hv_virtio_fs_rename_folder("Missing", "Drive") == -ENOENT, 1);
+    check("invalid alias", hv_virtio_fs_rename_folder("Card", "a/b") == -EINVAL, 1);
+    check("second share", hv_virtio_fs_add_folder("Taken", card), 0);
+    check("cannot replace another alias", hv_virtio_fs_rename_folder("Card", "Taken") == -EEXIST, 1);
+    hv_virtio_fs_remove_folder("Taken");
+    fh = fs_open(cardfile, 0, &err);
+    check("rename share in place", hv_virtio_fs_rename_folder("Card", "Travel Card"), 0);
+    check("old alias released", hv_virtio_fs_dup_folder("Card") == -ENOENT, 1);
+    check("new alias listed", fs_lists(1, "Travel Card"), 1);
+    rd[0] = fh;
+    check("open file survives rename", fs_call(15, cardfile, rd, 40, text, sizeof text, &n) == 0 &&
+          n == 11 && !memcmp(text, "on the card", 11), 1);
+    rel[0] = fh;
+    fs_call(18, cardfile, rel, 24, NULL, 0, NULL);
+
+    /* Pause before the first lookup of the new name, then restore using the new alias. */
     len = hv_virtio_fs_state(f, NULL, 0);
     saved = malloc(len);
     hv_virtio_fs_state(f, saved, len);
     check("put back with an added folder", (uint32_t)hv_virtio_fs_set_state(f, saved, len), 0);
     free(saved);
     check("its node still reads the card", fs_lists(top, "card.txt"), 1);
+    check("saved alias resolves to the same node", fs_lookup(1, "Travel Card", &err, NULL), top);
+    check("restore original share name", hv_virtio_fs_rename_folder("Travel Card", "Card"), 0);
+    check("live alias keeps its node", fs_lookup(1, "Card", &err, NULL), top);
+    check("renamed alias gone from listing", fs_lists(1, "Travel Card"), 0);
 
     /* Shared again (the iPad does so each time Details opens): the same folder changes nothing; another folder at the
        same path (a drive connected anew) replaces it, and the old node is stale. */
