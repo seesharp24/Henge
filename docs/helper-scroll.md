@@ -1,7 +1,8 @@
 # Pixel scrolling via Henge Helper
 
-This opt-in experiment covers the hardware trackpad and mouse on iPad. It leaves
-direct touchscreen gestures and the Mac display refresh setting alone.
+This opt-in experiment covers the touchscreen, hardware trackpad and mouse
+on iPad. All three share a connection and the same scroll speed and direction
+settings. The Mac display refresh setting stays unchanged.
 
 ## Try it
 
@@ -16,17 +17,36 @@ direct touchscreen gestures and the Mac display refresh setting alone.
    a fast swipe, a reversal and an abrupt stop over the same document. Try each
    device separately. Turn the switch off to compare your original mode.
    Scroll speed and Reverse scrolling apply to the experiment.
-4. **Fallback active** means the selected wheel or two-finger mode handles
-   new input. This includes waiting for the helper or permission. Turning the
+4. **Fallback active** means the touchscreen uses the Mac's USB trackpad
+   gestures and hardware devices use the selected fallback. Turning the
    switch off closes the stream. It leaves macOS permission settings alone.
+
+## Touchscreen controls
+
+One finger points. In Touchscreen click mode, tap to left-click, hold to drag
+and tap with two fingers to right-click. With Helper connected, slide two
+fingers to scroll. Extra fingers stay local, so pinch and Spaces gestures
+are unavailable through this path. Four fingers still reveal Henge's controls.
+
+When the second finger lands, Henge lifts the pointing finger on the Mac and
+tracks the midpoint on the iPad. The first four points of displacement let
+you tap without scrolling. Once the swipe starts, the initial movement is
+included. Lifting one finger leaves the pointer still. Replacing that finger
+starts from the new midpoint. The helper receives only relative motion.
+
+If a sample cannot be sent during a swipe, Henge starts the USB contacts
+at their current positions. A gesture already using USB stays there until
+all fingers lift, even if Helper reconnects.
 
 ## What to measure
 
-Details shows session totals for accepted axis callbacks (including zeroes),
+Details shows session totals for accepted scroll samples (including zeroes),
 nonempty batches and buffer overwrites. During sustained input it also shows
 the last measured rate of nonzero callbacks in a window of at least 250 ms.
-This measures what GameController delivers. The hardware sampling rate and
-any earlier coalescing by iPadOS remain unknown.
+This measures delivery to Henge. The hardware sampling rate and any earlier
+coalescing by iPadOS remain unknown. In **Touchscreen diagnostics**, look for
+the Helper sample count to increase during a swipe. The USB pair count
+should stay still when that swipe uses Helper.
 
 The helper menu shows samples received on this connection, stale samples
 discarded and batches limited in size. These counters reset on reconnect.
@@ -37,8 +57,10 @@ after the helper has posted multiple events.
 
 - GameController delivers hardware callbacks on a serial queue. Button and
   pointer handling still runs on the main thread. A scroll record carries
-  one axis delta, a temporary attachment number, a sequence number, scroll
+  one or two axis deltas, a temporary source number, a sequence number, scroll
   scale and two uptime timestamps for the device sample and its arrival.
+  UIKit supplies touchscreen movement on the main thread. Each new touch
+  swipe gets its own source number to clear leftover velocity.
 - The iPad keeps the newest 128 records in memory. The helper requests a batch
   over the existing private guest share at `/.henge/scroll-v1`. A single
   outstanding request sleeps until input or a 20-second idle check. Each reply

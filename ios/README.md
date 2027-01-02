@@ -68,12 +68,14 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
   A trackpad or mouse goes through GameController with the pointer locked,
   which iPadOS allows only for an app filling the screen. On iPad, **Details → Pointer**
   has an experimental [Pixel scrolling via Helper](../docs/helper-scroll.md) switch for
-  hardware scrolling. Wheel steps and two-finger gestures remain available as the fallback.
-- **Touchscreen gestures** use the virtual USB trackpad. Each callback sends all active
-  contacts on that surface, including stationary fingers. If the VM missed a press,
-  the next frame can restore it. The Mac still handles gesture recognition. **Details →
-  Pointer → Touchscreen diagnostics** shows two-finger frames observed and delivered
-  to USB buffers, individual contact recoveries, rejected frames and cancellations.
+  mouse, trackpad and touchscreen scrolling. Hardware scrolling can fall back to
+  wheel steps or two-finger gestures.
+- **Touchscreen gestures** use one finger to point and two to scroll. When Helper
+  is connected, Henge recognizes the scroll on the iPad and sends relative movement.
+  With Helper off or unavailable, the virtual USB trackpad sends all active contacts,
+  including stationary fingers. If the VM missed a press, the next frame can restore
+  it. **Details → Pointer → Touchscreen diagnostics** shows observed frames, samples
+  sent to Helper, USB deliveries, fallbacks, recoveries, rejections and cancellations.
   A busy guest may receive fewer frames because queued movements can be combined.
   These counts reset when the session opens. Run `make test-scroll` and
   `make build/test_devices && build/test_devices` for the contact and USB tests.

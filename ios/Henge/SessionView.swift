@@ -1017,7 +1017,7 @@ struct SessionView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     DisclosureGroup("Touchscreen diagnostics") {
                         Text(touchStatus).font(.footnote).monospacedDigit()
-                        Text("Counts since the session opened. USB counts reports sent to the Mac. A busy Mac can receive fewer frames when moves are combined.")
+                        Text("Counts since the session opened. Helper receives movement only. USB counts two-finger trackpad reports when using the fallback. A busy Mac can receive fewer frames when moves are combined.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

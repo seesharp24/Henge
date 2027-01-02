@@ -8,10 +8,10 @@ struct HardwareScrollPicker: View {
     var body: some View {
         Toggle("Pixel scrolling via Helper", isOn: $pixel)
         if pixel {
-            Text("Experimental. For a hardware mouse or trackpad. Open Henge Helper on the Mac and choose Allow Pixel Scrolling if available. The fallback works until the helper connects.")
+            Text("Two fingers on the touchscreen, a mouse or a trackpad can scroll through Henge Helper. On the Mac, choose Allow Pixel Scrolling if offered. Until connected, the touchscreen uses the Mac’s trackpad gestures.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
-        Picker(pixel ? "Scrolling fallback" : "Hardware scrolling", selection: $twoFingerScroll) {
+        Picker(pixel ? "Hardware scrolling fallback" : "Hardware scrolling", selection: $twoFingerScroll) {
             Text("Wheel steps").tag(false)
             Text("Two-finger gesture").tag(true)
         }

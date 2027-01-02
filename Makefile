@@ -384,7 +384,7 @@ restore-objs: $(RESTORE_OBJ)
 $(B)/test_scroll_fingers: ios/Henge/ScrollFingers.swift ios/Henge/ScrollWheel.swift tests/test_scroll_fingers.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
-$(B)/test_touch_contacts: ios/Henge/TouchContacts.swift tests/test_touch_contacts.swift | $(B)
+$(B)/test_touch_contacts: ios/Henge/TouchContacts.swift ios/Henge/TouchScroll.swift tests/test_touch_contacts.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
 test-scroll: $(B)/test_scroll_fingers $(B)/test_touch_contacts

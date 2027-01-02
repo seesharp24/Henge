@@ -747,6 +747,15 @@ int henge_vm_touch_snapshot(int first, uint32_t active, uint32_t began, const in
     return result;
 }
 uint64_t henge_vm_touch_pairs(void) { return hv_xhci_touch_pairs(); }
+/* A local multi-touch press still wakes the VM and cancels a pending paste.
+   Lift only this surface's pointing finger before sending relative scroll. */
+int henge_vm_touch_takeover(int first, uint32_t ts_ms) {
+    if (!lock_input()) return -1;
+    atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
+    int result = hv_vm_wake_input() ? -1 : hv_vm_touch_snapshot(first, 0, 0, NULL, ts_ms);
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
     if (!lock_input()) return;
     hv_vm_scroll_pair(id, phase, left, right, y, ts_ms);

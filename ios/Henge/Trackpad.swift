@@ -1,10 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// A surface that works like a Mac's trackpad — it is one: the engine presents it on
-/// the Mac's USB bus as a Magic Trackpad 2, so the Mac's own multitouch engine sees
-/// the fingers: two scroll, three swipe between Spaces and to Mission Control, four
-/// show the session's hidden controls.
+/// One finger points on the emulated USB trackpad. When Pixel scrolling is
+/// connected, two fingers scroll through Helper and extra fingers stay local.
+/// Otherwise the Mac interprets gestures. Four fingers show session controls.
 ///
 /// Clicking depends on the input mode (Settings > Trackpad):
 ///  - Touchscreen: the surface itself clicks. A quick tap is a left click, a quick
@@ -30,9 +29,11 @@ struct Trackpad: UIViewRepresentable {
     struct Diagnostics {
         let initialPairs = henge_vm_touch_pairs()
         var pairs = 0, recovered = 0, rejected = 0, cancelled = 0
+        var helperSamples = 0, fallbacks = 0
         var summary: String {
             let delivered = henge_vm_touch_pairs() &- initialPairs
             return "Two-finger frames · \(pairs) observed · \(delivered) on USB\n" +
+                "\(helperSamples) touch samples to Helper · \(fallbacks) mid-swipe fallbacks\n" +
                 "\(recovered) contacts recovered · \(rejected) frames rejected · \(cancelled) cancellations"
         }
     }
@@ -48,6 +49,8 @@ struct Trackpad: UIViewRepresentable {
 
         fileprivate var firstID: Int32 = 1
         private var fingers = TouchContacts<UITouch>()
+        private var scroll = TouchScroll()
+        private var source: UInt32 = 0
         private var started = Date()
         private var travelled: CGFloat = 0
         private var mostFingers = 0
@@ -92,9 +95,36 @@ struct Trackpad: UIViewRepresentable {
            and scroll inertia goes wild on release. */
         private static func ms(_ t: TimeInterval) -> UInt32 { UInt32(truncatingIfNeeded: Int(t * 1000)) }
 
-        private func send(_ time: TimeInterval, began: UInt32 = 0) {
+        private func send(_ time: TimeInterval, began: UInt32 = 0, cancelled: Bool = false) {
             if fingers.count == 2 { Trackpad.diagnostics.pairs += 1 }
-            let repaired = henge_vm_touch_snapshot(firstID, fingers.active, began, fingers.xy, Self.ms(time))
+            let action = scroll.update(count: fingers.count, cancelled: cancelled,
+                                       ready: henge_pixel_ready() != 0,
+                                       center: fingers.midpoint { $0.location(in: self) })
+            var down = began
+            switch action {
+            case .usb:
+                break
+            case .takeOver:
+                endDrag()
+                if henge_vm_touch_takeover(firstID, Self.ms(time)) >= 0 {
+                    source = HardwareMouse.shared.nextScrollSource()
+                    return
+                }
+                Trackpad.diagnostics.rejected += 1
+                scroll.fallBack()
+            case .move(let dx, let dy):
+                suppressTap = true
+                if henge_vm_pixel_scroll(source, dx, dy, HardwareMouse.shared.scrollScale, time) != 0 {
+                    Trackpad.diagnostics.helperSamples += 1
+                    return
+                }
+                scroll.fallBack()
+                Trackpad.diagnostics.fallbacks += 1
+                down = fingers.active
+            case .quiet:
+                return
+            }
+            let repaired = henge_vm_touch_snapshot(firstID, fingers.active, down, fingers.xy, Self.ms(time))
             if repaired < 0 { Trackpad.diagnostics.rejected += 1 }
             else { Trackpad.diagnostics.recovered += Int(repaired) }
         }
@@ -176,7 +206,7 @@ struct Trackpad: UIViewRepresentable {
                 Trackpad.diagnostics.cancelled += 1
                 endDrag()
             }
-            send(touches.map(\.timestamp).max() ?? 0)
+            send(touches.map(\.timestamp).max() ?? 0, cancelled: cancelled)
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */
             /* The whole gesture is over. */
             let wasHolding = holding

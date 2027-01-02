@@ -215,7 +215,7 @@ final class HardwareMouse {
     private var buttonsLogged = 0
     private var restX: Float = 0, restY: Float = 0
     private var speed: Float = 1
-    private var scrollScale: Float = 1
+    private(set) var scrollScale: Float = 1
     private var twoFingerScroll = false
     private var wheel = ScrollWheel()
     private let scrollFingers = ScrollFingers()
@@ -339,11 +339,18 @@ final class HardwareMouse {
         sideways.until = 0
     }
 
+    /// Both hardware attachments and touchscreen swipes use the same helper
+    /// stream. A new source clears the previous gesture's velocity.
+    func nextScrollSource() -> UInt32 {
+        attachment &+= 1
+        if attachment == 0 { attachment = 1 }
+        return attachment
+    }
+
     private func attach(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput, !mice.contains(where: { $0 === mouse }) else { return }
         mice.append(mouse)
-        attachment &+= 1
-        sources[ObjectIdentifier(mouse)] = attachment
+        sources[ObjectIdentifier(mouse)] = nextScrollSource()
         HengeLog.log("input", "mouse: \(mouse.vendorName ?? "?"), right button \(input.rightButton != nil), middle \(input.middleButton != nil)")
         bind(mouse)
     }

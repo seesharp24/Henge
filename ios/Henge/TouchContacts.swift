@@ -1,3 +1,5 @@
+import CoreGraphics
+
 /// A surface owns five fixed slots. A callback can mention just one finger.
 /// Keep the other positions until their own lift, including across a rejected frame.
 struct TouchContacts<Key: Equatable> {
@@ -6,6 +8,18 @@ struct TouchContacts<Key: Equatable> {
     private(set) var active: UInt32 = 0
     var count: Int { active.nonzeroBitCount }
     var isEmpty: Bool { active == 0 }
+
+    /// Use points on the actual view, independent of the emulated pad's sensor size.
+    func midpoint(_ location: (Key) -> CGPoint) -> CGPoint {
+        precondition(count == 2)
+        var center = CGPoint.zero
+        for case let key? in keys {
+            let point = location(key)
+            center.x += point.x / 2
+            center.y += point.y / 2
+        }
+        return center
+    }
 
     @discardableResult
     mutating func observe(_ key: Key, at point: (Int32, Int32)) -> Bool {
