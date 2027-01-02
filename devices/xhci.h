@@ -77,13 +77,13 @@ typedef struct HvXhci {
     uint32_t tp_ts;    /* the report timestamp, one per report */
     uint8_t tp_reports[HV_TP_REPORTS][HV_TP_REPORT_LEN];
     uint8_t tp_rlen[HV_TP_REPORTS];
-    uint8_t tp_scroll_moves; /* consecutive hardware scroll moves at the tail, capped at two */
+    uint8_t tp_scroll_moves; /* consecutive coalescible moves at the tail, capped at two */
     uint32_t tp_rhead, tp_rtail;
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
     uint64_t tp_delivered;
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
-    uint32_t tp_multi_logs; /* multi-finger deliveries logged, capped */
+    uint32_t tp_multi_logs; /* reserved to keep older saved sessions compatible */
     uint8_t tp_f1[8];   /* feature report 1: the header for the selected sensor register */
     int tp_f1_len;
     /* The absolute pointer: where it is (0..HV_PTR_MAX on each axis) and whether
@@ -111,6 +111,11 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
 /* Any thread: send one frame with every finger's current state (ends a move batch),
    stamped with the touch sample's own clock (ms). */
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
+/* One surface owns five slots starting at ID 1 or 6. active and began are
+   five-bit masks, xy has five interleaved sensor-coordinate pairs. Returns
+   the number of contacts recreated without a down, or -1 if rejected. */
+int hv_xhci_touch_snapshot(HvXhci *x, int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms);
+uint64_t hv_xhci_touch_pairs(void);
 /* A hardware scroll updates two contacts in a single USB report. */
 void hv_xhci_scroll_pair(HvXhci *x, int id, int phase, int left, int right, int y, uint32_t ts_ms);
 

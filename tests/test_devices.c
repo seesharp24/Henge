@@ -185,6 +185,107 @@ static void wr8(uint64_t pa, uint8_t v) { hv_phys_write(&m, pa, &v, 1); }
 static void wr64(uint64_t pa, uint64_t v) { hv_phys_write(&m, pa, &v, 8); }
 static uint8_t *ram(uint64_t pa) { return hv_phys_ptr(&m, pa, 1); }
 
+static unsigned report_ids(const HvXhci *x, unsigned index, int state) {
+    unsigned slot = index % HV_TP_REPORTS, ids = 0;
+    const uint8_t *r = x->tp_reports[slot];
+    for (int i = 12; i < x->tp_rlen[slot]; i += 9)
+        if ((r[i+3] >> 5) == state) ids |= 1u << (r[i+8] & 15);
+    return ids;
+}
+
+static void test_touch_snapshot(void) {
+    HvXhci pad = {.m = &m, .mu = PTHREAD_MUTEX_INITIALIZER};
+    HvXhci *x = &pad;
+    int32_t xy[10] = {2100, 2200, 3100, 2200, 4000, 2100, 5000, 1000, 6000, 1000};
+    const unsigned pair = (1u << 1) | (1u << 2);
+    check("touch: reject foreign surface", hv_xhci_touch_snapshot(x, 12, 3, 3, xy, 99) < 0, 1);
+    check("touch: reject foreign ID", hv_xhci_touch_snapshot(x, 1, 32, 0, xy, 99) < 0, 1);
+    check("touch: reject missing coordinates", hv_xhci_touch_snapshot(x, 1, 3, 3, NULL, 99) < 0, 1);
+    check("touch: reject down outside active set", hv_xhci_touch_snapshot(x, 1, 1, 2, xy, 99) < 0, 1);
+    check("touch: land together", hv_xhci_touch_snapshot(x, 1, 3, 3, xy, 100), 0);
+    check("touch: one landing", x->tp_rtail, 1);
+    check("touch: two contacts", report_ids(x, 0, 4), pair);
+    hv_xhci_touch_snapshot(x, 1, 0, 0, NULL, 120);
+    check("touch: simultaneous stop", report_ids(x, 1, 7), pair);
+    check("touch: empty after lift", x->tp_rlen[2], 12);
+    hv_xhci_touch_snapshot(x, 1, 0, 0, NULL, 130);
+    check("touch: duplicate lift quiet", x->tp_rtail, 3);
+
+    /* Omit either down or both. Each move supplies both positions. Only
+       the first accepted move should have to recreate missing contacts. */
+    for (unsigned lost = 1; lost <= 3; lost++) {
+        unsigned accepted = 3 & ~lost, base = lost * 2000;
+        hv_xhci_touch_snapshot(x, 1, accepted, accepted, xy, base);
+        for (int i = 1; i <= 60; i++) {
+            x->tp_rhead = x->tp_rtail;
+            xy[3] = 2200 + i;
+            int repairs = hv_xhci_touch_snapshot(x, 1, 3, 0, xy, base + 16*i);
+            check("touch: recover missing press once", repairs, i == 1 ? __builtin_popcount(lost) : 0);
+            check("touch: no dead moves", report_ids(x, x->tp_rtail - 1, 4), pair);
+        }
+        hv_xhci_touch_snapshot(x, 1, 0, 0, NULL, base + 980);
+    }
+
+    x->tp_rhead = x->tp_rtail;
+    uint32_t first = x->tp_rtail;
+    hv_xhci_touch_snapshot(x, 1, 3, 3, xy, 8000);
+    for (int i = 1; i <= 120; i++) {
+        xy[1] = xy[3] = 2200 + i;
+        hv_xhci_touch_snapshot(x, 1, 3, 0, xy, 8000 + 8*i);
+    }
+    hv_xhci_touch_snapshot(x, 1, 0, 0, NULL, 8980);
+    check("touch: preserve landing during backlog", x->tp_rhead, first);
+    check("touch: bound queued pair motion", x->tp_rtail - first, 12);
+    check("touch: preserve original pair", report_ids(x, first, 4), pair);
+    const uint8_t *last = x->tp_reports[(x->tp_rtail - 3) % HV_TP_REPORTS];
+    check("touch: preserve latest sample clock", (last[9] >> 3) | last[10] << 5 | last[11] << 13, 8960);
+    check("touch: preserve stop", report_ids(x, x->tp_rtail - 2, 7), pair);
+    check("touch: preserve lift", x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS], 12);
+
+    x->tp_rhead = x->tp_rtail;
+    hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 9000);
+    hv_xhci_touch_snapshot(x, 6, 1, 1, xy, 9010);
+    unsigned other = (1u << 14) | (1u << 15) | (1u << 6), prev = 0;
+    const unsigned masks[] = {1, 3, 7, 15, 31, 29, 28, 0};
+    for (unsigned i = 0; i < sizeof masks / sizeof *masks; i++) {
+        hv_xhci_touch_snapshot(x, 1, masks[i], masks[i] & ~prev, xy, 9020 + 10*i);
+        check("touch: protect other pad and hardware", report_ids(x, x->tp_rtail - 1, 4), other | (masks[i] << 1));
+        prev = masks[i];
+    }
+    hv_xhci_touch_snapshot(x, 6, 1, 1, xy, 9120); /* lost previous lift */
+    check("touch: stop reused slot", report_ids(x, x->tp_rtail - 3, 7), 1u << 6);
+    check("touch: separate old and new contacts", report_ids(x, x->tp_rtail - 2, 4), other & ~(1u << 6));
+    check("touch: clean restart", report_ids(x, x->tp_rtail - 1, 4), other);
+    hv_xhci_release_all(x);
+    check("touch: pause releases all", x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS], 12);
+
+    /* Feed real IN transfer descriptors in fixture RAM. A short buffer, a
+       hardware pair and a lift must not appear as paired direct deliveries. */
+    x->tp_rhead = x->tp_rtail;
+    x->tp_ts = 0;
+    uint64_t ring = VMAPPLE_MEM + 0x5100000, buffer = ring + 0x1000;
+    memset(ram(ring), 0, 0x2000);
+    for (int i = 0; i < 5; i++) {
+        wr64(ring + 16*i, buffer + 128*i);
+        wr32(ring + 16*i + 8, i == 1 ? 21 : 102);
+        wr32(ring + 16*i + 12, 1u << 10 | 1);
+    }
+    x->slots[1].dev = 1;
+    x->slots[1].ep_running[3] = 1;
+    x->slots[1].ep[3] = (HvXhciRing){.dequeue = ring, .ccs = 1};
+    uint64_t initial = hv_xhci_touch_pairs();
+    hv_xhci_touch_snapshot(x, 1, 3, 3, xy, 10000);
+    hv_xhci_touch_snapshot(x, 1, 3, 0, xy, 10016);
+    hv_xhci_touch_snapshot(x, 1, 0, 0, NULL, 10032);
+    hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 10048);
+    hv_xhci_poll(x);
+    check("touch: first USB finger", rd8(buffer + 20) & 15, 1);
+    check("touch: second USB finger", rd8(buffer + 29) & 15, 2);
+    check("touch: USB reports drained", x->tp_rhead, x->tp_rtail);
+    check("touch: only complete direct pairs counted", hv_xhci_touch_pairs() - initial, 1);
+    pthread_mutex_destroy(&x->mu);
+}
+
 /* A port reset reads PR set for 10 ms, then ends with the port enabled in U0 and one port event. A full event ring
    takes an Event Ring Full Error in its last free slot and nothing more until the driver moves ERDP. */
 static void test_xhci_port_reset(void) {
@@ -2002,6 +2103,7 @@ int main(void) {
     test_gic_private_sources();
     test_gpu_task_pages();
     test_scroll_pair();
+    test_touch_snapshot();
     test_input_release();
     test_xhci_remote_wake();
     test_xhci_port_reset();

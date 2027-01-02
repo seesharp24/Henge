@@ -150,6 +150,7 @@ void hv_vm_scroll_step(int dx, int dy);
    ts_ms is the touch sample's own clock in ms (see hv_xhci_touch). */
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms);
 void hv_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
+int hv_vm_touch_snapshot(int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms);
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
 
 void hv_vm_touch_button(int down); /* the pad's full press (a click) */

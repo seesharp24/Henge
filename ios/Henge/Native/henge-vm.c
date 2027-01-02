@@ -739,6 +739,14 @@ void henge_vm_touch_frame(uint32_t ts_ms) {
     hv_vm_touch_frame(ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
+int henge_vm_touch_snapshot(int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms) {
+    if (!lock_input()) return -1;
+    if (began) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
+    int result = hv_vm_touch_snapshot(first, active, began, xy, ts_ms);
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
+uint64_t henge_vm_touch_pairs(void) { return hv_xhci_touch_pairs(); }
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
     if (!lock_input()) return;
     hv_vm_scroll_pair(id, phase, left, right, y, ts_ms);

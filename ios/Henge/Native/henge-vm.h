@@ -183,6 +183,10 @@ void henge_vm_scroll_step(int dx, int dy);
    sample's own clock in ms, so the guest computes finger speed from real sample timing. */
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms);
 void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
+/* All five slots for one surface, including stationary touches. Returns
+   recovered contacts or -1 when this input could not be accepted. */
+int henge_vm_touch_snapshot(int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms);
+uint64_t henge_vm_touch_pairs(void); /* lifetime two-finger USB report count */
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
 
 void henge_vm_touch_button(int down); /* the pad's full press (a click) */

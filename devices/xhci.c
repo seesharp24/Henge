@@ -1,6 +1,7 @@
 #include "xhci.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
@@ -546,6 +547,14 @@ static void run_ep0(HvXhci *x, int slot) {
     }
 }
 
+/* One VM runs in the iPad process. Keep telemetry outside saved controller state.
+   Count complete, two-contact direct reports written into guest USB buffers. */
+static _Atomic uint64_t direct_pairs;
+
+uint64_t hv_xhci_touch_pairs(void) {
+    return atomic_load_explicit(&direct_pairs, memory_order_relaxed);
+}
+
 /* Give the device's waiting reports to the interrupt IN endpoint's posted transfers. */
 static void run_ep_in(HvXhci *x, int slot) {
     struct HvXhciSlot *s = &x->slots[slot];
@@ -591,21 +600,14 @@ static void run_ep_in(HvXhci *x, int slot) {
             uint32_t len = x->tp_rlen[x->tp_rhead % HV_TP_REPORTS];
             uint32_t n = want < len ? want : len;
             const uint8_t *rep = x->tp_reports[x->tp_rhead % HV_TP_REPORTS];
-            wr(x, buf, rep, n);
+            int written = hv_phys_write(x->m, buf, rep, n) == 0;
             x->tp_rhead++;
             x->tp_delivered++;
             if (x->tp_delivered <= 16) fprintf(stderr, "hengevm: xhci: trackpad: %u bytes to the guest (delivered %llu)\n", n, (unsigned long long)x->tp_delivered);
-            if (len >= 30 && x->tp_multi_logs < 40) { /* two fingers or more: dump the frame so we can watch them move */
-                x->tp_multi_logs++;
-                int nf = (int)((len - 12) / 9);
-                fprintf(stderr, "hengevm: xhci: trackpad: %d fingers:", nf);
-                for (int i = 0; i < nf; i++) {
-                    const uint8_t *b = rep + 12 + 9 * i;
-                    int xc = b[0] | ((b[1] & 0x1f) << 8); if (xc & 0x1000) xc -= 0x2000;
-                    int yc = ((b[1] >> 5) & 0x7) | (b[2] << 3) | ((b[3] & 0x3) << 11); if (yc & 0x1000) yc -= 0x2000;
-                    fprintf(stderr, " [id%d x%d y%d s%d]", b[8] & 0xf, xc, yc, (b[3] >> 5) & 7);
-                }
-                fprintf(stderr, "\n");
+            if (written && n == len && n == 30 && (rep[15] >> 5) == 4 && (rep[24] >> 5) == 4) {
+                unsigned a = (rep[20] & 15) - 1u, b = (rep[29] & 15) - 1u;
+                if (a < 10 && b < 10 && a / 5 == b / 5)
+                    atomic_fetch_add_explicit(&direct_pairs, 1, memory_order_relaxed);
             }
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
@@ -1258,6 +1260,55 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
     else if (f && phase == 0) tp_queue(x, ts_ms, 0);
     pthread_mutex_unlock(&x->mu);
     if (f && phase != 1) hv_machine_wake(x->m); /* moves go out in touch_frame */
+}
+
+/* Reconcile all contacts owned by a UIKit surface under one lock. A lost
+   begin can be repaired even if only the other finger moved. The other
+   surface and the hardware scroll pairs (12...15) keep their own state. */
+int hv_xhci_touch_snapshot(HvXhci *x, int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms) {
+    if (!x || (first != 1 && first != 6) || (active & ~31u) || (began & ~active) || (active && !xy)) return -1;
+    pthread_mutex_lock(&x->mu);
+    uint32_t old = 0;
+    int others = 0;
+    for (int i = 0; i < HV_TP_FINGERS; i++) {
+        const struct HvTpFinger *f = &x->tp_fingers[i];
+        if (!f->in) continue;
+        unsigned slot = (unsigned)(f->id - first);
+        if (slot < 5) old |= 1u << slot;
+        else others++;
+    }
+    if (others + __builtin_popcount(active) > HV_TP_FINGERS) {
+        pthread_mutex_unlock(&x->mu);
+        return -1;
+    }
+    /* Reusing an ID after a lost lift still needs a distinct stop. */
+    uint32_t lifted = old & (~active | began);
+    if (lifted) {
+        for (int i = 0; i < 5; i++)
+            if (lifted & (1u << i)) tp_contact(x, first + i, 2, 0, 0);
+        tp_queue(x, ts_ms, 0);
+        for (int i = 0; i < HV_TP_FINGERS; i++) {
+            struct HvTpFinger *f = &x->tp_fingers[i];
+            unsigned slot = (unsigned)(f->id - first);
+            if (f->in && slot < 5 && (lifted & (1u << slot))) f->in = f->state = 0;
+        }
+        if (lifted & active) tp_queue(x, ts_ms, 0);
+    }
+    for (int i = 0; i < 5; i++) {
+        if (!(active & (1u << i))) continue;
+        int px = xy[2*i], py = xy[2*i+1];
+        px = px < 0 ? 0 : px > HV_TP_SENSOR_X ? HV_TP_SENSOR_X : px;
+        py = py < 0 ? 0 : py > HV_TP_SENSOR_Y ? HV_TP_SENSOR_Y : py;
+        tp_contact(x, first + i, 0, px, py);
+    }
+    /* Preserve normal sample timing. Only compact a backed-up, stable
+       two-finger stream, never landings, lifts or mixed-device reports. */
+    int compact = !others && !began && old == active && __builtin_popcount(active) == 2 &&
+                  x->tp_rtail - x->tp_rhead >= 8;
+    if (active || old) tp_queue(x, ts_ms, compact);
+    pthread_mutex_unlock(&x->mu);
+    if (active || old) hv_machine_wake(x->m);
+    return __builtin_popcount(active & ~(old | began));
 }
 
 void hv_xhci_scroll_pair(HvXhci *x, int id, int phase, int left, int right, int y, uint32_t ts_ms) {

@@ -17,8 +17,26 @@ struct Trackpad: UIViewRepresentable {
     /// Four fingers tapped together: the session shows its hidden controls.
     static let revealTap = Notification.Name("henge.trackpad.revealTap")
 
-    func makeUIView(context: Context) -> Surface { Surface() }
+    // In portrait the screen and the separate pad can both have live touches.
+    var panel = false
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        view.firstID = panel ? 6 : 1
+        return view
+    }
     func updateUIView(_ view: Surface, context: Context) {}
+    static func dismantleUIView(_ view: Surface, coordinator: ()) { view.cancelGesture() }
+
+    struct Diagnostics {
+        let initialPairs = henge_vm_touch_pairs()
+        var pairs = 0, recovered = 0, rejected = 0, cancelled = 0
+        var summary: String {
+            let delivered = henge_vm_touch_pairs() &- initialPairs
+            return "Two-finger frames · \(pairs) observed · \(delivered) on USB\n" +
+                "\(recovered) contacts recovered · \(rejected) frames rejected · \(cancelled) cancellations"
+        }
+    }
+    @MainActor static var diagnostics = Diagnostics()
 
     final class Surface: UIView, UIPointerInteractionDelegate {
         /// The emulated pad's sensor, in the Magic Trackpad 2's own units.
@@ -28,14 +46,12 @@ struct Trackpad: UIViewRepresentable {
         private static let tapTime: TimeInterval = 0.3
         private static let tapDistance: CGFloat = 8
 
-        private struct Finger { var touch: UITouch; var id: Int32 }
-
-        private var fingers: [Finger] = []
-        private var freeIds = Set<Int32>(1...5) /* a touch screen reports five fingers at most */
+        fileprivate var firstID: Int32 = 1
+        private var fingers = TouchContacts<UITouch>()
         private var started = Date()
         private var travelled: CGFloat = 0
         private var mostFingers = 0
-        private var touchesLogged = 0
+        private var suppressTap = false
 
         /* Touchscreen-mode clicking. */
         private var holding = false
@@ -76,6 +92,21 @@ struct Trackpad: UIViewRepresentable {
            and scroll inertia goes wild on release. */
         private static func ms(_ t: TimeInterval) -> UInt32 { UInt32(truncatingIfNeeded: Int(t * 1000)) }
 
+        private func send(_ time: TimeInterval, began: UInt32 = 0) {
+            if fingers.count == 2 { Trackpad.diagnostics.pairs += 1 }
+            let repaired = henge_vm_touch_snapshot(firstID, fingers.active, began, fingers.xy, Self.ms(time))
+            if repaired < 0 { Trackpad.diagnostics.rejected += 1 }
+            else { Trackpad.diagnostics.recovered += Int(repaired) }
+        }
+
+        private func endDrag() {
+            cancelHold()
+            if holding {
+                holding = false
+                henge_vm_mouse_button(0, 0)
+            }
+        }
+
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             let touches = touches.filter { $0.type != .indirectPointer }
             guard !touches.isEmpty else { return }
@@ -83,81 +114,82 @@ struct Trackpad: UIViewRepresentable {
                 started = Date()
                 travelled = 0
                 mostFingers = 0
+                suppressTap = false
                 if tapsClick { buzz.prepare() }
             }
-            for t in touches {
-                guard let id = freeIds.min() else { break }
-                freeIds.remove(id)
-                fingers.append(Finger(touch: t, id: id))
-                let (x, y) = sensor(t)
-                henge_vm_touch(id, 0, x, y, Self.ms(t.timestamp))
-                if touchesLogged < 12 {
-                    touchesLogged += 1
-                    HengeLog.log("input", "trackpad: finger \(id) down at \(x),\(y)")
-                }
-            }
+            let prior = fingers.active
+            for t in touches { fingers.observe(t, at: sensor(t)) }
+            guard prior != fingers.active else { return }
+            send(event?.timestamp ?? touches.map(\.timestamp).max() ?? 0, began: fingers.active & ~prior)
             mostFingers = max(mostFingers, fingers.count)
             guard tapsClick else { return }
             if fingers.count >= 2 {
-                cancelHold()
-                if holding { /* a drag becomes a multi-finger gesture */
-                    holding = false
-                    henge_vm_mouse_button(0, 0)
-                }
+                endDrag()
             } else {
                 armHold()
             }
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            var moved = false
-            let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
             /* A drag with the iPad's own pointer, while it isn't locked: the Mac's pointer follows it. */
             if let t = touches.first(where: { $0.type == .indirectPointer }) { AbsolutePointer.move(to: t.location(in: nil)) }
+            guard touches.contains(where: { $0.type != .indirectPointer }) else { return }
+            let prior = fingers.active
             for t in touches where t.type != .indirectPointer {
-                guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
+                guard fingers.observe(t, at: sensor(t)) else { continue }
                 let now = t.location(in: self), before = t.previousLocation(in: self)
                 travelled += abs(now.x - before.x) + abs(now.y - before.y)
-                let (x, y) = sensor(t)
-                henge_vm_touch(fingers[i].id, 1, x, y, ts)
-                moved = true
             }
-            /* Moving means pointing or a gesture, not a tap or a press-to-drag. */
+            // UIKit may still know about a stationary finger whose begin we missed.
+            // Only this view's touches qualify, never a finger on the controls.
+            if let live = event?.touches(for: self) {
+                for t in live where t.type != .indirectPointer && t.phase == .stationary {
+                    fingers.observe(t, at: sensor(t))
+                }
+            }
+            if fingers.active != prior {
+                suppressTap = true
+                mostFingers = max(mostFingers, fingers.count)
+                endDrag()
+            }
             if tapsClick && travelled >= Self.tapDistance && !holding { cancelHold() }
-            /* One frame with every finger that moved, so the guest sees a gesture's
-               fingers move together rather than one at a time. */
-            if moved { henge_vm_touch_frame(ts) }
+            send(event?.timestamp ?? touches.first?.timestamp ?? 0)
         }
 
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches, cancelled: false) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches, cancelled: true) }
 
-        private func lift(_ touches: Set<UITouch>) {
-            var lifted: [Int32] = []
-            fingers.removeAll { finger in
-                guard touches.contains(finger.touch), finger.touch.type != .indirectPointer else { return false }
-                freeIds.insert(finger.id)
-                lifted.append(finger.id)
-                return true
+        fileprivate func cancelGesture() {
+            guard !fingers.isEmpty else { return }
+            fingers = TouchContacts()
+            send(ProcessInfo.processInfo.systemUptime)
+            endDrag()
+            StickyKeys.shared.releaseAll()
+        }
+
+        private func lift(_ touches: Set<UITouch>, cancelled: Bool) {
+            let prior = fingers.active
+            for t in touches { fingers.lift(t) }
+            guard prior != fingers.active else { return }
+            if cancelled {
+                suppressTap = true
+                Trackpad.diagnostics.cancelled += 1
+                endDrag()
             }
-            guard !lifted.isEmpty else { return }
-            let ts = Self.ms(touches.map(\.timestamp).max() ?? 0)
-            for id in lifted { henge_vm_touch(id, 2, 0, 0, ts) }
+            send(touches.map(\.timestamp).max() ?? 0)
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */
             /* The whole gesture is over. */
-            if tapsClick {
-                cancelHold()
+            let wasHolding = holding
+            endDrag()
+            if tapsClick && !wasHolding && !suppressTap {
                 let quick = Date().timeIntervalSince(started) < Self.tapTime
                 let still = travelled < Self.tapDistance
-                if holding {
-                    holding = false
-                    henge_vm_mouse_button(0, 0) /* let go of the drag */
-                } else if quick && still {
+                if quick && still {
                     if mostFingers == 1 { click(0) }      /* a tap is a left click */
                     else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
                 }
             }
-            if mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
+            if !suppressTap, mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
                 NotificationCenter.default.post(name: Trackpad.revealTap, object: nil)
             }
             StickyKeys.shared.releaseAll()

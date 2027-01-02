@@ -1525,6 +1525,15 @@ void hv_vm_touch_frame(uint32_t ts_ms) {
     end_input();
 }
 
+int hv_vm_touch_snapshot(int first, uint32_t active, uint32_t began, const int32_t *xy, uint32_t ts_ms) {
+    if (!begin_input(active != 0)) return -1;
+    hv_qos_input(&m);
+    wake_display();
+    int recovered = hv_xhci_touch_snapshot(board.usb, first, active, began, xy, ts_ms);
+    end_input();
+    return recovered;
+}
+
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
     if (!begin_input(phase != 2)) return;
     if (phase != 2) hv_scroll_trace_input(); /* 2: the fingers lift */

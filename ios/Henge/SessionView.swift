@@ -68,6 +68,7 @@ struct SessionView: View {
     @State private var helperRunning = false
     @AppStorage(HardwareMouse.pixelScrollKey) private var pixelScroll = false
     @State private var pixelStatus = ""
+    @State private var touchStatus = ""
     @State private var helperVersion: String?
     @State private var sharedFolders: [SharedFolders.Entry] = []
     @State private var renamingFolder: SharedFolders.Entry?
@@ -340,6 +341,7 @@ struct SessionView: View {
             activeScene = scenePhase == .active
             UIDevice.current.isBatteryMonitoringEnabled = true
             resetAutoSleep()
+            Trackpad.diagnostics = .init()
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
         }
@@ -565,7 +567,7 @@ struct SessionView: View {
         let compact = layout.pad.height < 260
         return VStack(spacing: 0) {
             ZStack {
-                Trackpad()
+                Trackpad(panel: true)
                 if compact {
                     Text("Trackpad").font(.system(size: 14)).foregroundStyle(Desk.faint).allowsHitTesting(false)
                 } else {
@@ -940,6 +942,7 @@ struct SessionView: View {
         sample.windows = henge_vm_scroll_memory(&sample.waitMS, &sample.readMB, &sample.decompressedMB)
         sample.guestPressure = henge_share_guest_memory(&sample.guestSwapMB)
         if sample != memory { memory = sample }
+        touchStatus = Trackpad.diagnostics.summary
         if pixelScroll {
             var samples: UInt64 = 0, lost: UInt64 = 0, batches: UInt64 = 0
             let rate = henge_pixel_stats(&samples, &lost, &batches)
@@ -1012,6 +1015,11 @@ struct SessionView: View {
                     Slider(value: $scrollSpeed, in: 0.1...1.5)
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    DisclosureGroup("Touchscreen diagnostics") {
+                        Text(touchStatus).font(.footnote).monospacedDigit()
+                        Text("Counts since the session opened. USB counts reports sent to the Mac. A busy Mac can receive fewer frames when moves are combined.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 Section("Shared Folders") {
                     LabeledContent("Shared", value: "Henge in Files")
