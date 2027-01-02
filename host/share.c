@@ -11,6 +11,7 @@
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
+#include "pixel_scroll.h"
 
 #include <copyfile.h>
 #include <dirent.h>
@@ -74,6 +75,7 @@ static uint64_t sleep_deadline;
 void hv_share_reset_session(void) {
     pthread_mutex_lock(&clip_mu);
     share_session++;
+    hv_pixel_reset(share_session);
     free(device_clip);
     device_clip = NULL, device_clip_len = 0;
     free(guest_clip);
@@ -337,6 +339,7 @@ typedef struct Request {
     char destination[PATH_MAX]; /* decoded path */
     char if_header[256];
     char content_type[64];
+    int pixel_upgrade;
     char helper[32];   /* X-Henge-Helper: the menu bar helper's version, on its requests */
     long long length;
     int chunked, expect_continue, close, overwrite, depth;
@@ -1182,6 +1185,14 @@ static int sleep_post(Conn *c, Request *r) {
 
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
+    if (!strcmp(r->path, HV_PIXEL_PATH)) {
+        r->close = 1;
+        if (strcmp(r->method, "GET") || !r->pixel_upgrade || r->query[0] || r->chunked || r->length ||
+            r->expect_continue || !r->helper[0] || strcmp(r->helper, helper_version) || c->have != c->at)
+            return respond_empty(c, r, 400, "Bad Request");
+        if (hv_pixel_serve(c->fd, c->session)) return respond_empty(c, r, 409, "Unavailable");
+        return 0;
+    }
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
         if (body_discard(c, r) != 0) return -1;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", install_script, sizeof install_script - 1);
@@ -1294,6 +1305,7 @@ static int read_request(Conn *c, Request *r) {
         else if (header_is(line, "Overwrite", &v)) r->overwrite = v[0] != 'F' && v[0] != 'f';
         else if (header_is(line, "If", &v)) snprintf(r->if_header, sizeof r->if_header, "%s", v);
         else if (header_is(line, "Content-Type", &v)) snprintf(r->content_type, sizeof r->content_type, "%s", v);
+        else if (header_is(line, "Upgrade", &v)) r->pixel_upgrade = !strcmp(v, HV_PIXEL_UPGRADE);
         else if (header_is(line, "X-Henge-Helper", &v)) snprintf(r->helper, sizeof r->helper, "%s", v);
         else if (header_is(line, "Destination", &v)) {
             const char *p = v;

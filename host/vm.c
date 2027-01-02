@@ -32,6 +32,7 @@
 #include "platform.h"
 #include "sysreg.h"
 #include "scroll_trace.h"
+#include "pixel_scroll.h"
 #include "snapshot.h"
 
 static HvMachine m;
@@ -1477,6 +1478,17 @@ static void wheel_async(uint16_t axis, int amount) {
 }
 void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
+
+int hv_vm_pixel_scroll(uint32_t source, float dx, float dy, float scale, double stamp) {
+    if (!begin_input(1)) return 0;
+    int queued = hv_pixel_push(source, dx, dy, scale, stamp);
+    if (queued) {
+        hv_qos_input(&m);
+        wake_display();
+    }
+    end_input();
+    return queued;
+}
 
 void hv_vm_scroll_step(int dx, int dy) {
     if (!begin_input(1)) return;

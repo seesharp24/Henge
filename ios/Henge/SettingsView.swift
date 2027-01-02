@@ -3,8 +3,15 @@ import SwiftUI
 struct HardwareScrollPicker: View {
     @AppStorage(HardwareMouse.twoFingerScrollKey) private var twoFingerScroll = false
 
+    @AppStorage(HardwareMouse.pixelScrollKey) private var pixel = false
+
     var body: some View {
-        Picker("Hardware scrolling", selection: $twoFingerScroll) {
+        Toggle("Pixel scrolling via Helper", isOn: $pixel)
+        if pixel {
+            Text("Experimental. For a hardware mouse or trackpad. Open Henge Helper on the Mac and choose Allow Pixel Scrolling if available. The fallback works until the helper connects.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        Picker(pixel ? "Scrolling fallback" : "Hardware scrolling", selection: $twoFingerScroll) {
             Text("Wheel steps").tag(false)
             Text("Two-finger gesture").tag(true)
         }

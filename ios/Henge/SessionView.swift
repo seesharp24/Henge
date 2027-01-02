@@ -66,6 +66,8 @@ struct SessionView: View {
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
     @State private var helperRunning = false
+    @AppStorage(HardwareMouse.pixelScrollKey) private var pixelScroll = false
+    @State private var pixelStatus = ""
     @State private var helperVersion: String?
     @State private var sharedFolders: [SharedFolders.Entry] = []
     @State private var renamingFolder: SharedFolders.Entry?
@@ -294,6 +296,7 @@ struct SessionView: View {
                 /* iPadOS asks again for the lock only when told to: back from the background, the Mac's pointer followed
                    the iPad's for the rest of a session (25 minutes on 2026-11-29). Ask now and once the window has
                    settled, since it can still be on its way back to full screen. */
+                HardwareMouse.shared.setSuspended(false)
                 HardwareMouse.shared.refresh()
                 PointerLock.set(!pointerNeeded)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -307,6 +310,7 @@ struct SessionView: View {
             Sharing.cancelSleepCheck()
             StickyKeys.shared.releaseAll()
             HardwareKeys.releaseAll()
+            HardwareMouse.shared.setSuspended(true)
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
             guard bootRAM > 0 else { return } // A load waits for the foreground before starting.
@@ -936,6 +940,13 @@ struct SessionView: View {
         sample.windows = henge_vm_scroll_memory(&sample.waitMS, &sample.readMB, &sample.decompressedMB)
         sample.guestPressure = henge_share_guest_memory(&sample.guestSwapMB)
         if sample != memory { memory = sample }
+        if pixelScroll {
+            var samples: UInt64 = 0, lost: UInt64 = 0, batches: UInt64 = 0
+            let rate = henge_pixel_stats(&samples, &lost, &batches)
+            let speed = rate > 0 ? " · \(rate) nonzero callbacks/s" : ""
+            pixelStatus = henge_pixel_ready() == 0 ? "Fallback active" :
+                "Connected\(speed) · \(samples) samples · \(batches) batches · \(lost) overwritten"
+        } else { pixelStatus = "" }
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
         sharedFolders = SharedFolders.entries
@@ -991,7 +1002,12 @@ struct SessionView: View {
                     }
                     .pickerStyle(.segmented)
                     Toggle("Sharp edges", isOn: $sharpCursor)
-                    if Device.isPad { HardwareScrollPicker() }
+                    if Device.isPad {
+                        HardwareScrollPicker()
+                        if pixelScroll && !pixelStatus.isEmpty {
+                            Text(pixelStatus).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
                     LabeledContent("Scroll speed", value: String(format: "%.1f×", scrollSpeed))
                     Slider(value: $scrollSpeed, in: 0.1...1.5)
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")

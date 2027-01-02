@@ -181,10 +181,32 @@ final class HardwareMouse {
     static let speedKey = "henge.mouse.speed"
     static let reverseKey = "henge.mouse.reverse"
     static let scrollSpeedKey = "henge.mouse.scrollSpeed"
+    static let pixelScrollKey = "henge.mouse.pixelScroll"
     static let twoFingerScrollKey = "henge.mouse.twoFingerScroll"
 
     private var observers: [NSObjectProtocol] = []
     private var mice: [GCMouse] = []
+    private let capture = DispatchQueue(label: "com.henge.hardware.scroll", qos: .userInteractive)
+    private var pixel = false
+    private var suspended = false
+    private var attachment: UInt32 = 0
+    private var sources: [ObjectIdentifier: UInt32] = [:]
+    // Invalidate queued callbacks on detach, suspension and mode changes.
+    // Keep the same token on pointer-lock refresh so a button-up isn't lost.
+    private final class Binding {
+        let lock = NSLock()
+        var scale: Float = 1
+        var valid = true
+        func invalidate() { lock.withLock { valid = false } }
+        func onMain(_ body: @escaping () -> Void) {
+            if Thread.isMainThread {
+                if valid { body() }
+            } else {
+                DispatchQueue.main.async { [weak self] in if self?.valid == true { body() } }
+            }
+        }
+    }
+    private var bindings: [ObjectIdentifier: Binding] = [:]
     /// For the log: motion reports from GameController, the steps of it sent to the Mac, and button changes, since
     /// the session started; and the moves at the last pointer lock change, to say whether any came in between.
     private(set) var movesIn = 0, stepsOut = 0, buttonsIn = 0
@@ -215,6 +237,7 @@ final class HardwareMouse {
         guard observers.isEmpty else { PointerLock.set(true); return }
         let defaults = UserDefaults.standard
         speed = defaults.object(forKey: Self.speedKey) == nil ? 1 : Float(defaults.double(forKey: Self.speedKey))
+        suspended = UIApplication.shared.applicationState != .active
         updateScrollSettings()
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.updateScrollSettings()
@@ -231,6 +254,7 @@ final class HardwareMouse {
         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] note in
             guard let self, let mouse = note.object as? GCMouse else { return }
             self.releaseButtons()
+            self.unbind(mouse)
             self.mice.removeAll { $0 === mouse }
         })
         observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { [weak self] note in
@@ -252,9 +276,10 @@ final class HardwareMouse {
     func refresh() {
         guard !observers.isEmpty else { return }
         let before = mice.count
-        mice.removeAll { mouse in !GCMouse.mice().contains { $0 === mouse } }
-        let gone = before - mice.count
         let current = GCMouse.mice()
+        for mouse in mice where !current.contains(where: { $0 === mouse }) { unbind(mouse) }
+        mice.removeAll { mouse in !current.contains { $0 === mouse } }
+        let gone = before - mice.count
         var added = 0
         for mouse in current where !mice.contains(where: { $0 === mouse }) {
             attach(mouse)
@@ -272,8 +297,16 @@ final class HardwareMouse {
         releaseButtons()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        for mouse in mice {
-            guard let input = mouse.mouseInput else { continue }
+        henge_pixel_enable(0)
+        for mouse in mice { unbind(mouse) }
+        mice.removeAll()
+    }
+
+    private func unbind(_ mouse: GCMouse) {
+        let key = ObjectIdentifier(mouse)
+        bindings.removeValue(forKey: key)?.invalidate()
+        sources[key] = nil
+        if let input = mouse.mouseInput {
             input.mouseMovedHandler = nil
             input.leftButton.pressedChangedHandler = nil
             input.rightButton?.pressedChangedHandler = nil
@@ -281,7 +314,20 @@ final class HardwareMouse {
             input.scroll.xAxis.valueChangedHandler = nil
             input.scroll.yAxis.valueChangedHandler = nil
         }
-        mice.removeAll()
+        mouse.handlerQueue = .main
+    }
+
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        suspended = value
+        henge_pixel_enable(pixel && !suspended && !observers.isEmpty ? 1 : 0)
+        rebind()
+    }
+
+    private func rebind() {
+        for token in bindings.values { token.invalidate() }
+        bindings.removeAll()
+        for mouse in mice { bind(mouse) }
     }
 
     func releaseButtons() {
@@ -296,25 +342,54 @@ final class HardwareMouse {
     private func attach(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput, !mice.contains(where: { $0 === mouse }) else { return }
         mice.append(mouse)
+        attachment &+= 1
+        sources[ObjectIdentifier(mouse)] = attachment
         HengeLog.log("input", "mouse: \(mouse.vendorName ?? "?"), right button \(input.rightButton != nil), middle \(input.middleButton != nil)")
         bind(mouse)
     }
 
     private func bind(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput else { return }
-        input.mouseMovedHandler = { [weak self] _, dx, dy in self?.moved(dx, dy) }
-        input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(0, pressed) }
-        input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(1, pressed) }
-        input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(2, pressed) }
-        // The combined callback carries the previous value of the other axis.
-        // Each axis callback identifies the delta that actually belongs to this sample.
-        input.scroll.xAxis.valueChangedHandler = { [weak self, weak input] _, value in
-            guard let input else { return }
-            self?.scrolled(dx: 0, dy: value, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.yAxis.value == 0)
+        let key = ObjectIdentifier(mouse)
+        guard let source = sources[key] else { return }
+        let token = bindings[key] ?? Binding()
+        token.lock.withLock { token.scale = scrollScale }
+        bindings[key] = token
+        let active = !suspended
+        let usePixel = pixel && active
+        // handlerQueue applies to the whole device. Pointer and button state
+        // still belongs to main, including the windowed pointer and click steadying.
+        mouse.handlerQueue = usePixel ? capture : .main
+        input.mouseMovedHandler = { [weak self, weak token] _, dx, dy in
+            guard active else { return }
+            token?.onMain { self?.moved(dx, dy) }
         }
-        input.scroll.yAxis.valueChangedHandler = { [weak self, weak input] _, value in
-            guard let input else { return }
-            self?.scrolled(dx: value, dy: 0, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.xAxis.value == 0)
+        for (index, button) in [input.leftButton, input.rightButton, input.middleButton].enumerated() {
+            button?.pressedChangedHandler = { [weak self, weak token] _, _, pressed in
+                guard active else { return }
+                token?.onMain { self?.button(Int32(index), pressed) }
+            }
+        }
+        // The combined callback carries the previous value of the other axis.
+        let scroll: (Float, Float, Bool) -> Void = { [weak self, weak input, weak token] dx, dy, zero in
+            guard active, let token, let input else { return }
+            let stamp = input.lastEventTimestamp
+            if usePixel {
+                let consumed = token.lock.withLock {
+                    !token.valid || henge_vm_pixel_scroll(source, dx, dy, token.scale, stamp) != 0
+                }
+                if consumed { return }
+            }
+            token.onMain {
+                guard let self, !self.suspended else { return }
+                self.scrolled(dx: dx, dy: dy, time: stamp, stopped: zero)
+            }
+        }
+        input.scroll.xAxis.valueChangedHandler = { [weak input] _, v in
+            scroll(0, v, v == 0 && input?.scroll.yAxis.value == 0)
+        }
+        input.scroll.yAxis.valueChangedHandler = { [weak input] _, v in
+            scroll(v, 0, v == 0 && input?.scroll.xAxis.value == 0)
         }
     }
 
@@ -395,17 +470,27 @@ final class HardwareMouse {
             ? 0.3 : defaults.double(forKey: Self.scrollSpeedKey)
         let scale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
         let newScale = (defaults.bool(forKey: Self.reverseKey) ? -scale : scale) / 0.3
+        let newPixel = defaults.bool(forKey: Self.pixelScrollKey)
         let newMode = defaults.bool(forKey: Self.twoFingerScrollKey)
         if observers.isEmpty || newMode != twoFingerScroll {
             HengeLog.log("input", "hardware scrolling: \(newMode ? "two-finger gesture" : "wheel steps")")
         }
-        if newMode != twoFingerScroll || newScale != scrollScale {
+        let changedRoute = newPixel != pixel
+        if changedRoute {
+            releaseButtons()
+        } else if newMode != twoFingerScroll || newScale != scrollScale {
             scrollFingers.end()
             wheel = ScrollWheel()
             sideways.until = 0
+            for token in bindings.values { token.lock.withLock { token.scale = newScale } }
         }
         twoFingerScroll = newMode
         scrollScale = newScale
+        pixel = newPixel
+        if observers.isEmpty || changedRoute {
+            henge_pixel_enable(pixel && !suspended ? 1 : 0)
+            rebind()
+        }
     }
 
     private func scrolled(dx: Float, dy: Float, time: TimeInterval, stopped: Bool) {

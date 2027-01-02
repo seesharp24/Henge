@@ -13,7 +13,7 @@ VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
 METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem $(B)/test_stream $(B)/test_native_calls \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
+        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_pixel_scroll $(B)/test_preview \
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
         $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_shared_folders $(B)/test_photo_export $(B)/test_session_memory
@@ -68,12 +68,12 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 # Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
 # .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
 PREVIEW_LIBS = -framework Foundation -framework ImageIO -framework Vision -framework CoreGraphics -framework UniformTypeIdentifiers
-HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
+HELPER_SRC = tools/henge-helper.m tools/guest-scroll.m tools/guest-scroll.h host/pixel_scroll.h tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
 HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
 $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS" "$(B)/helper/Henge Helper.app/Contents/Resources"
 	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wextra -O2 \
-		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit -framework IOKit $(PREVIEW_LIBS) -Ihost tools/henge-helper.m tools/guest-preview.m host/preview.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
+		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit -framework IOKit $(PREVIEW_LIBS) -Ihost tools/henge-helper.m tools/guest-scroll.m tools/guest-preview.m host/preview.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
 	sed 's/@VERSION@/$(HELPER_VERSION)/g' tools/henge-helper-Info.plist > "$(B)/helper/Henge Helper.app/Contents/Info.plist"
 	cp tools/guest-quiet-mac.sh "$(B)/helper/Henge Helper.app/Contents/Resources/quiet-mac.sh"
 	codesign -f -s - "$(B)/helper/Henge Helper.app"
@@ -86,11 +86,14 @@ $(B)/kwindow_probe.o: host/kwindow_probe.c host/kwindow_probe.h
 $(B)/preview.o: host/preview.m host/preview.h | $(B)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
-$(B)/share.o: host/share.c host/share.h host/preview.h | $(B)
+$(B)/pixel_scroll.o: host/pixel_scroll.c host/pixel_scroll.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
-	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
+$(B)/share.o: host/share.c host/share.h host/preview.h host/pixel_scroll.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/pixel_scroll.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
+	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/pixel_scroll.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers -framework CoreFoundation \
 	    -framework AppKit -framework QuartzCore $(VIDEO_LIBS) -o $@
 
@@ -131,8 +134,11 @@ $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 $(B)/test_net_wait: tests/test_net_wait.c $(B)/net_wait.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(B)/test_share: tests/test_share.c $(B)/share.o $(B)/preview.o
+$(B)/test_share: tests/test_share.c $(B)/share.o $(B)/pixel_scroll.o $(B)/preview.o
 	$(CC) $(CFLAGS) $^ $(PREVIEW_LIBS) -o $@
+
+$(B)/test_pixel_scroll: tests/test_pixel_scroll.m tools/guest-scroll.m tools/guest-scroll.h $(B)/share.o $(B)/pixel_scroll.o $(B)/preview.o
+	$(CC) $(CFLAGS) -fobjc-arc -fblocks -Itools -DHENGE_HELPER_VERSION='"1.test"' $(filter %.m %.o,$^) $(PREVIEW_LIBS) -o $@
 
 $(B)/test_vt_encoder: tests/test_vt_encoder.c $(B)/vt_encoder.o
 	$(CC) $(CFLAGS) $^ -framework CoreFoundation -o $@
@@ -180,7 +186,7 @@ $(B)/test_saved_session: ios/Henge/SavedSession.swift tests/test_saved_session.s
 $(B)/test_guest_assertions: tests/test_guest_assertions.m tools/guest-sleep.h | $(B)
 	$(CC) -fobjc-arc -framework Foundation -framework IOKit $< -o $@
 
-$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/usb_host.o
+$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/pixel_scroll.o $(B)/preview.o $(B)/usb_host.o
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -lz -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
@@ -272,7 +278,7 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp
 IB = build/ios
-IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/csr.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_wait.c host/dns_proxy.c host/share.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
+IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/csr.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_wait.c host/dns_proxy.c host/share.c host/pixel_scroll.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/host/preview.o $(IB)/devices/pvg_metal.o $(IB)/devices/vt_direct.o
 

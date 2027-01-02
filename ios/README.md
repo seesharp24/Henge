@@ -66,8 +66,9 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
   backwards. iOS may use Control-Space to switch keyboards. Run
   `make test-hardware-shortcuts` to check shortcut and release handling.
   A trackpad or mouse goes through GameController with the pointer locked,
-  which iPadOS allows only for an app filling the screen. The first scroll values are logged to
-  `henge.log`, to tune scrolling from a real device.
+  which iPadOS allows only for an app filling the screen. On iPad, **Details → Pointer**
+  has an experimental [Pixel scrolling via Helper](../docs/helper-scroll.md) switch for
+  hardware scrolling. Wheel steps and two-finger gestures remain available as the fallback.
 - **Chips**: the virtual CPU offers Armv8.5 instructions (`core/sysreg.c`), which
   macOS uses and which run as they are, so Henge needs an A14 or M1 or newer.
 

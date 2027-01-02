@@ -1,5 +1,6 @@
 #include "pvg_lite.h"
 #include "share.h"
+#include "pixel_scroll.h"
 #include "net_slirp.h"
 #include <sys/mman.h>
 #include "henge-vm.h"
@@ -697,6 +698,19 @@ void henge_vm_mouse_scroll(int dx, int dy) {
     if (dx) hv_vm_mouse_hwheel(dx);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_pixel_enable(int enabled) { hv_pixel_enable(enabled); }
+int henge_pixel_ready(void) { return hv_pixel_ready(); }
+uint32_t henge_pixel_stats(uint64_t *samples, uint64_t *lost, uint64_t *batches) {
+    return hv_pixel_stats(samples, lost, batches);
+}
+
+int henge_vm_pixel_scroll(uint32_t source, float dx, float dy, float scale, double stamp) {
+    if (!lock_input()) return 0;
+    int queued = hv_vm_pixel_scroll(source, dx, dy, scale, stamp);
+    pthread_rwlock_unlock(&api_lock);
+    return queued;
+}
+
 void henge_vm_scroll_step(int dx, int dy) {
     if (!lock_input()) return;
     hv_vm_scroll_step(dx, dy);

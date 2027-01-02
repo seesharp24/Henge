@@ -173,6 +173,10 @@ void henge_vm_mouse_move(int dx, int dy);
 void henge_vm_mouse_button(int button, int down);
 /* Wheel units: dy > 0 up, dx > 0 right. */
 void henge_vm_mouse_scroll(int dx, int dy);
+void henge_pixel_enable(int enabled);
+int henge_pixel_ready(void);
+uint32_t henge_pixel_stats(uint64_t *samples, uint64_t *lost, uint64_t *batches);
+int henge_vm_pixel_scroll(uint32_t source, float dx, float dy, float scale, double stamp);
 void henge_vm_scroll_step(int dx, int dy);
 /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch

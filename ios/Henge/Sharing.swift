@@ -229,6 +229,7 @@ enum Sharing {
         let info = Bundle.main.infoDictionary
         status["henge"] = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
         status["jit"] = henge_vm_state() == 1
+        if UserDefaults.standard.bool(forKey: HardwareMouse.pixelScrollKey) { status["pixelScroll"] = true }
         switch henge_vm_cpu_class() {
         case 0: status["cpus"] = "fast"
         case 1: status["cpus"] = "efficiency"

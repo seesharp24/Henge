@@ -6,6 +6,7 @@
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
 #import <AppKit/AppKit.h>
 #import "guest-sleep.h"
+#import "guest-scroll.h"
 #import "guest-preview.h"
 #import "guest-request.h"
 #include <sys/mount.h>
@@ -110,7 +111,11 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     [self showStatus];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [self followStatus]; });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [self followDeviceClipboard]; });
-    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { (void)t; [self sendClipboard]; }];
+    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [self sendClipboard];
+        if ([self.status[@"pixelScroll"] isEqual:@YES] && self.connected) hengePixelConnectIfNeeded();
+    }];
     [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) { (void)t; [self keepMounted]; [self showStatus]; }];
     [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:^(NSTimer *t) { (void)t; [self checkForUpdate]; }];
     [self keepMounted];
@@ -579,6 +584,16 @@ static NSMenuItem *info(NSString *title) {
     NSString *sipLine = [self sipLabel];
     if (sipLine) [menu addItem:info(sipLine)];
     [menu addItem:NSMenuItem.separatorItem];
+    if ([self.status[@"pixelScroll"] isEqual:@YES]) {
+        if (!CGPreflightPostEventAccess()) {
+            [menu addItem:[self action:@"Allow Pixel Scrolling…" selector:@selector(allowPixelScrolling:) on:NO]];
+        } else if (hengePixelConnected()) {
+            uint64_t received, stale, clipped;
+            hengePixelStats(&received, &stale, &clipped);
+            [menu addItem:info(@"Pixel scrolling connected")];
+            [menu addItem:info([NSString stringWithFormat:@"%llu samples · %llu stale · %llu capped batches", received, stale, clipped])];
+        } else [menu addItem:info(@"Pixel scrolling connecting…")];
+    }
     BOOL sync = [NSUserDefaults.standardUserDefaults boolForKey:SyncKey];
     [menu addItem:[self action:@"Sync Clipboard with iPad" selector:@selector(toggleSync:) on:sync]];
     if (sync && self.syncedAt)
@@ -743,6 +758,11 @@ static NSMenuItem *info(NSString *title) {
     [self ask:now ? @"autohide-on" : @"autohide-off"];
     [self assume:@"autoHide" is:@(now)];
     if (now) [self assume:@"controls" is:@"hidden"];
+}
+
+- (void)allowPixelScrolling:(id)sender {
+    (void)sender;
+    if (CGRequestPostEventAccess()) hengePixelConnectIfNeeded();
 }
 
 // ---- the clipboard ----
